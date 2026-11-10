@@ -17,6 +17,20 @@ pub struct Run {
     pub bastion: Option<String>,
     #[serde(rename = "s")]
     pub splits: Vec<Lite>,
+    /// Steps inside the splits (see `splits::is_step_event`). `None` = not recorded (comparison
+    /// data saved before steps existed), `Some(empty)` = recorded, nothing happened.
+    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<Step>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Step {
+    /// Index into `Run::splits`.
+    pub i: u8,
+    /// Timeline event.
+    pub v: String,
+    /// ms from the split's start.
+    pub t: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -58,6 +72,18 @@ impl Run {
                     r: s.death_resets.min(255) as u8,
                 })
                 .collect(),
+            steps: Some(
+                s.iter()
+                    .enumerate()
+                    .flat_map(|(i, sp)| {
+                        splits::steps_in(m, uuid, sp).into_iter().map(move |(v, t)| Step {
+                            i: i.min(255) as u8,
+                            v,
+                            t: t.min(u32::MAX as u64) as u32,
+                        })
+                    })
+                    .collect(),
+            ),
         }
     }
 }
@@ -215,6 +241,122 @@ pub fn summarise<'a>(runs: impl IntoIterator<Item = &'a Run>, cat: &Cat, rules: 
         s.cut = Some(cut);
     }
     s
+}
+
+/// Where the time goes inside one split: for each step, how long after the split's start it
+/// happened. Only finished splits with recorded steps count, under the same rules as split times.
+#[derive(Clone, Debug, Default)]
+pub struct Breakdown {
+    /// Finished splits counted.
+    pub runs: usize,
+    /// Split durations of those splits.
+    pub total: Vec<u64>,
+    /// (event, times from the split's start) for each step seen at least once.
+    pub steps: Vec<(String, Vec<u64>)>,
+}
+
+impl Breakdown {
+    pub fn times(&self, event: &str) -> &[u64] {
+        self.steps.iter().find(|(e, _)| e == event).map(|(_, t)| t.as_slice()).unwrap_or(&[])
+    }
+    /// Share of counted splits this step happened in.
+    pub fn share(&self, event: &str) -> Option<f64> {
+        (self.runs > 0).then(|| self.times(event).len() as f64 / self.runs as f64)
+    }
+}
+
+pub fn breakdown<'a>(runs: impl IntoIterator<Item = &'a Run>, kind: SplitKind, rules: Rules) -> Breakdown {
+    // (duration, steps) for each split that counts
+    let mut picked: Vec<(u64, Vec<(&str, u64)>)> = Vec::new();
+    for run in runs {
+        let Some(steps) = &run.steps else { continue };
+        for (i, sp) in run.splits.iter().enumerate() {
+            if sp.k != kind || !sp.f || (sp.x > 0 && rules.exclude_deaths) {
+                continue;
+            }
+            let st = steps.iter().filter(|s| s.i as usize == i).map(|s| (s.v.as_str(), s.t as u64)).collect();
+            picked.push((sp.d as u64, st));
+        }
+    }
+    if rules.drop_outliers {
+        let ds: Vec<u64> = picked.iter().map(|p| p.0).collect();
+        if let Some(cut) = outlier_cut(&ds) {
+            picked.retain(|p| p.0 <= cut);
+        }
+    }
+    let mut b = Breakdown { runs: picked.len(), ..Default::default() };
+    for (d, st) in picked {
+        b.total.push(d);
+        for (ev, t) in st {
+            match b.steps.iter_mut().find(|(e, _)| e == ev) {
+                Some((_, ts)) => ts.push(t),
+                None => b.steps.push((ev.to_string(), vec![t])),
+            }
+        }
+    }
+    b
+}
+
+/// One line of the step table. `event` is `None` for the split's end.
+#[derive(Clone, Debug)]
+pub struct StepRow {
+    pub event: Option<String>,
+    pub mine_share: Option<f64>,
+    pub others_share: Option<f64>,
+    /// Median ms from the split's start.
+    pub mine: Option<f64>,
+    pub others: Option<f64>,
+}
+
+/// Steps in at least this share of both sides' splits are "usual" and form the chain the
+/// "since last step" column follows. Occasional steps pick out unusual splits (armour on only
+/// in some bastions), so their medians don't chain with the rest.
+pub const USUAL_STEP_SHARE: f64 = 0.6;
+
+impl StepRow {
+    pub fn diff(&self) -> Option<f64> {
+        Some(self.mine? - self.others?)
+    }
+    pub fn usual(&self) -> bool {
+        self.event.is_none() || (self.mine_share.unwrap_or(0.0) >= USUAL_STEP_SHARE && self.others_share.unwrap_or(0.0) >= USUAL_STEP_SHARE)
+    }
+}
+
+/// Steps that happen in at least `MIN_STEP_SHARE` of either side's splits, in the order the
+/// comparison group usually does them, then the split's end.
+pub const MIN_STEP_SHARE: f64 = 0.25;
+
+pub fn step_rows(mine: &Breakdown, others: &Breakdown) -> Vec<StepRow> {
+    let mut events: Vec<&str> = Vec::new();
+    for b in [mine, others] {
+        for (e, _) in &b.steps {
+            if b.share(e).is_some_and(|s| s >= MIN_STEP_SHARE) && !events.contains(&e.as_str()) {
+                events.push(e);
+            }
+        }
+    }
+    let mut rows: Vec<StepRow> = events
+        .into_iter()
+        .map(|e| StepRow {
+            event: Some(e.to_string()),
+            mine_share: mine.share(e),
+            others_share: others.share(e),
+            mine: median(mine.times(e)),
+            others: median(others.times(e)),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let key = |r: &StepRow| r.others.or(r.mine).unwrap_or(f64::MAX);
+        key(a).total_cmp(&key(b))
+    });
+    rows.push(StepRow {
+        event: None,
+        mine_share: (mine.runs > 0).then_some(1.0),
+        others_share: (others.runs > 0).then_some(1.0),
+        mine: median(&mine.total),
+        others: median(&others.total),
+    });
+    rows
 }
 
 #[derive(Clone, Debug, Default)]
@@ -462,6 +604,38 @@ mod tests {
         t.push(20_000); // very fast: kept
         let cut = outlier_cut(&t).unwrap();
         assert!(cut > 75_000 && cut < 900_000, "{cut}");
+    }
+
+    #[test]
+    fn steps_are_timed_from_their_split_start() {
+        let m = load(14761471);
+        let run = Run::from_match(&m, ME);
+        let steps = run.steps.as_ref().unwrap();
+        assert!(!steps.is_empty());
+        for s in steps {
+            let sp = &run.splits[s.i as usize];
+            assert!(s.t < sp.d, "{} at {} in a {} ms split", s.v, s.t, sp.d);
+            assert!(crate::splits::is_step_event(&s.v));
+        }
+        let rules = Rules { exclude_deaths: false, drop_outliers: false };
+        let ow = breakdown([&run], SplitKind::Overworld, rules);
+        assert_eq!(ow.runs, 1);
+        let rows = step_rows(&ow, &ow);
+        // last row is the split's end, equal on both sides
+        let end = rows.last().unwrap();
+        assert!(end.event.is_none());
+        assert_eq!(end.diff(), Some(0.0));
+    }
+
+    #[test]
+    fn step_events_skip_roots_and_split_starts() {
+        use crate::splits::is_step_event;
+        assert!(is_step_event("story.smelt_iron"));
+        assert!(is_step_event("projectelo.timeline.death_spawnpoint"));
+        assert!(!is_step_event("story.root"));
+        assert!(!is_step_event("story.enter_the_nether"));
+        assert!(!is_step_event("projectelo.timeline.reset"));
+        assert!(!is_step_event("end.kill_dragon"));
     }
 
     #[test]

@@ -83,6 +83,85 @@ pub const DEATH_EVENT: &str = "projectelo.timeline.death";
 pub const DEATH_RESET_EVENT: &str = "projectelo.timeline.death_spawnpoint";
 pub const RESET_EVENT: &str = "projectelo.timeline.reset";
 pub const FORFEIT_EVENT: &str = "projectelo.timeline.forfeit";
+pub const DRAGON_DEATH_EVENT: &str = "projectelo.timeline.dragon_death";
+
+/// Timeline events that count as a step inside a split: advancements (each fires once per
+/// seed) plus death resets and the dragon dying. Not the root advancements (they fire at the
+/// start), split starts (those are split boundaries) or match bookkeeping.
+pub fn is_step_event(kind: &str) -> bool {
+    // end.kill_dragon only fires for some players; the dragon_death event is the real one
+    if kind.ends_with(".root") || kind == "end.kill_dragon" || SplitKind::ALL.iter().any(|k| k.start_event() == Some(kind)) {
+        return false;
+    }
+    if kind.starts_with("projectelo.") {
+        return kind == DEATH_RESET_EVENT || kind == DRAGON_DEATH_EVENT;
+    }
+    true
+}
+
+/// A readable name for a step event.
+pub fn step_label(kind: &str) -> String {
+    let known = match kind {
+        "story.smelt_iron" => "Iron smelted",
+        "story.mine_stone" => "Stone mined",
+        "story.iron_tools" => "Iron pickaxe",
+        "story.lava_bucket" => "Lava bucket",
+        "story.form_obsidian" => "Obsidian made",
+        "story.mine_diamond" => "Diamond mined",
+        "story.obtain_armor" => "Armour on",
+        "story.upgrade_tools" => "Stone tools",
+        "story.shiny_gear" => "Diamond armour",
+        "story.enchant_item" => "Enchanted",
+        "story.deflect_arrow" => "Shield block",
+        "nether.loot_bastion" => "Bastion chest opened",
+        "nether.obtain_crying_obsidian" => "Crying obsidian",
+        "nether.distract_piglin" => "Piglin given gold",
+        "nether.obtain_blaze_rod" => "First blaze rod",
+        "nether.charge_respawn_anchor" => "Anchor charged",
+        "nether.get_wither_skull" => "Wither skull",
+        "nether.obtain_ancient_debris" => "Ancient debris",
+        "nether.return_to_sender" => "Ghast killed with its fireball",
+        "nether.explore_nether" => "Nether biomes",
+        "adventure.kill_a_mob" => "First mob killed",
+        "adventure.shoot_arrow" => "First arrow shot",
+        "adventure.sleep_in_bed" => "Slept / bed used",
+        "adventure.ol_betsy" => "Crossbow shot",
+        "adventure.trade" => "Traded",
+        "husbandry.tactical_fishing" => "Fish bucket",
+        "end.dragon_breath" => "Dragon's breath",
+        "end.dragon_egg" => "Dragon egg",
+        DEATH_RESET_EVENT => "Death reset",
+        DRAGON_DEATH_EVENT => "Dragon killed",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let last = kind.rsplit(['.', '/']).next().unwrap_or(kind);
+    let mut out = last.replace('_', " ");
+    if let Some(f) = out.get(..1) {
+        out = f.to_uppercase() + &out[1..];
+    }
+    out
+}
+
+/// Step events inside one split for one player: each event's first time in the split, as ms
+/// from the split's start, in the order they happened.
+pub fn steps_in(m: &Match, uuid: &str, split: &Split) -> Vec<(String, u64)> {
+    let mut events: Vec<_> = m
+        .timelines
+        .iter()
+        .filter(|t| t.uuid == uuid && t.time > split.start_ms && t.time < split.end_ms && is_step_event(&t.kind))
+        .collect();
+    events.sort_by_key(|t| t.time);
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for t in events {
+        if !out.iter().any(|(k, _)| *k == t.kind) {
+            out.push((t.kind.clone(), t.time - split.start_ms));
+        }
+    }
+    out
+}
 
 /// Match time (ms) when the match ended for everyone.
 pub fn match_end_ms(m: &Match) -> u64 {

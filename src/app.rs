@@ -110,11 +110,20 @@ struct AnalysisKey {
     target: Option<(String, usize)>,
 }
 
+struct StepTable {
+    rows: Vec<stats::StepRow>,
+    /// Finished splits counted: yours, theirs.
+    mine_runs: usize,
+    others_runs: usize,
+}
+
 struct Analysis {
     key: AnalysisKey,
     splits: Vec<Row>,
     ows: Vec<Row>,
     bastions: Vec<Row>,
+    /// Step breakdown per split (SplitKind::ALL order).
+    steps: Vec<StepTable>,
     /// Matches analysed in this tab.
     n: usize,
     misc: stats::Misc,
@@ -160,6 +169,10 @@ pub struct App {
     /// own `startsAt` for the current season moves forward every day).
     season_prev: Option<(u32, Fetch<Leaderboard>)>,
     page: Page,
+    /// Split shown in the step breakdown.
+    step_split: SplitKind,
+    /// Debug screenshots ("steps-<split>"): show the step breakdown first.
+    steps_on_top: bool,
     mode: Mode,
     season: Option<Fetch<Leaderboard>>,
     analysis: Option<Analysis>,
@@ -239,6 +252,8 @@ impl App {
             season_retry: None,
             season_prev: None,
             page: Page::Overview,
+            step_split: SplitKind::Overworld,
+            steps_on_top: false,
             mode: Mode::Public,
             season: Some(season),
             analysis: None,
@@ -432,7 +447,11 @@ impl App {
             player: d.name.clone(),
             matches: d.matches.len(),
             // recompute every 25 new comparison matches, not every one
-            baseline: (season.unwrap_or(0), base.as_ref().map(|b| b.matches / 25).unwrap_or(0)),
+            baseline: (
+                season.unwrap_or(0),
+                // and every 250 matches given step times
+                base.as_ref().map(|b| b.matches / 25 + (b.no_steps.len() / 250) * 100_000).unwrap_or(0),
+            ),
             mode: self.mode,
             rules: self.rules(),
             tier: self.tier_for(d),
@@ -489,6 +508,17 @@ impl App {
         splits.insert(5, row(Cat::FortBlind, false));
         let ows = OW_TYPES.iter().map(|t| row(Cat::Ow(t.to_string()), false)).collect();
         let bastions = BASTION_TYPES.iter().map(|t| row(Cat::Bastion(t.to_string()), false)).collect();
+        let steps = SplitKind::ALL
+            .iter()
+            .map(|&k| {
+                let mine_b = stats::breakdown(mine.iter().copied(), k, rules);
+                let others_b = match &theirs {
+                    Some(t) => stats::breakdown(t.iter().copied(), k, rules),
+                    None => stats::breakdown(others.iter().copied(), k, rules),
+                };
+                StepTable { rows: stats::step_rows(&mine_b, &others_b), mine_runs: mine_b.runs, others_runs: others_b.runs }
+            })
+            .collect();
         let their_n = theirs_m.as_ref().map(|t| t.len()).unwrap_or(0);
         let their_misc = theirs_m.as_ref().map(|t| stats::misc(t, &their_uuid));
         drop(theirs);
@@ -504,6 +534,7 @@ impl App {
             splits,
             ows,
             bastions,
+            steps,
         });
     }
 }
@@ -869,8 +900,14 @@ impl App {
             Some((page, mode)) => {
                 let page = page.split_once('#').map(|(p, _)| p.to_string()).unwrap_or(page);
                 let page = if page.starts_with("compare=") { "overview".to_string() } else { page };
+                self.steps_on_top = false;
+                if let Some(k) = page.strip_prefix("steps-") {
+                    self.steps_on_top = true;
+                    self.step_split = SplitKind::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(k)).unwrap_or(SplitKind::Overworld);
+                }
                 self.page = match page.as_str() {
                     "splits" => Page::Splits,
+                    p if p.starts_with("steps-") => Page::Splits,
                     "types" => Page::Types,
                     "matches" | "match" => Page::Matches,
                     "graphs" | "graph-elo" => Page::Graphs,
@@ -1413,9 +1450,19 @@ impl App {
         }
         let me = d.profile.as_ref().map(|p| p.uuid.clone()).unwrap_or_default();
         let saved: Vec<loader::Saved> = self.saved.as_ref().map(|s| s.2.iter().filter(|p| p.uuid != me).cloned().collect()).unwrap_or_default();
-        let rank_label = format!("Players at my rank ({})", self.rank_name());
+        // my own tier, whatever the comparison is set to
+        let my_tier = d.profile.as_ref().and_then(|p| p.elo).or_else(|| d.season_elos.last().map(|s| s.1)).map(Tier::of);
+        let my_label = format!("Players at my rank ({} players)", my_tier.map(|t| t.name()).unwrap_or("All"));
+        let rank_label = match self.settings.compare_tier {
+            TierChoice::Auto => my_label.clone(),
+            TierChoice::All => "All players".to_string(),
+            TierChoice::Tier(t) if Some(t) == my_tier => my_label.clone(),
+            TierChoice::Tier(t) => format!("{} players", t.name()),
+        };
+        let per_tier = self.compare_season().map(|s| self.baseline.get(s).per_tier).unwrap_or_default();
         let ctx = ui.ctx().clone();
         let mut choose: Option<Option<String>> = None;
+        let mut pick_tier: Option<TierChoice> = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Compare with").font(theme::bold(15.0)));
             let current = match &self.compare_to {
@@ -1430,8 +1477,30 @@ impl App {
                 .selected_text(RichText::new(current).font(theme::bold(14.0)))
                 .width(260.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(self.compare_to.is_none(), &rank_label).on_hover_text("The comparison sample: ranked runs by players in your rank tier").clicked() {
-                        choose = Some(None);
+                    let on_ranks = self.compare_to.is_none();
+                    let tier_now = self.settings.compare_tier;
+                    let mine_sel = on_ranks && (tier_now == TierChoice::Auto || my_tier.is_some_and(|t| tier_now == TierChoice::Tier(t)));
+                    if ui.selectable_label(mine_sel, &my_label).on_hover_text("The comparison sample: ranked runs by players in your rank tier").clicked() {
+                        pick_tier = Some(TierChoice::Auto);
+                    }
+                    ui.label(RichText::new("Other ranks (what you do better or worse than them)").size(12.0).color(theme::DIM));
+                    for (i, t) in Tier::ALL.into_iter().enumerate().rev() {
+                        if Some(t) == my_tier {
+                            continue;
+                        }
+                        let rel = match my_tier {
+                            Some(m) if t.bounds().0 > m.bounds().0 => " · higher",
+                            Some(_) => " · lower",
+                            None => "",
+                        };
+                        let sel = on_ranks && tier_now == TierChoice::Tier(t);
+                        let text = format!("{} players{rel} · {} matches", t.name(), per_tier[i]);
+                        if ui.selectable_label(sel, text).on_hover_text(format!("Ranked runs by {} players ({}–{} Elo) from the sample", t.name(), t.bounds().0, t.bounds().1 - 1)).clicked() {
+                            pick_tier = Some(TierChoice::Tier(t));
+                        }
+                    }
+                    if ui.selectable_label(on_ranks && tier_now == TierChoice::All, "All players").clicked() {
+                        pick_tier = Some(TierChoice::All);
                     }
                     ui.separator();
                     ui.label(RichText::new(format!("Saved for {}", period.label().to_lowercase())).size(12.0).color(theme::DIM));
@@ -1466,9 +1535,17 @@ impl App {
                     self.compare_adding = false;
                 }
             }
+            let off_my_rank = match self.settings.compare_tier {
+                TierChoice::Auto => false,
+                TierChoice::Tier(t) => Some(t) != my_tier,
+                TierChoice::All => true,
+            };
+            if self.compare_to.is_none() && off_my_rank && ui.small_button("Back to my rank").clicked() {
+                pick_tier = Some(TierChoice::Auto);
+            }
             if self.compare_to.is_some() {
                 if ui.small_button("Back to my rank").clicked() {
-                    choose = Some(None);
+                    pick_tier = Some(TierChoice::Auto);
                 }
                 if let Some(c) = self.compare_data() {
                     let c = c.lock().unwrap();
@@ -1482,6 +1559,13 @@ impl App {
                 }
             }
         });
+        if let Some(t) = pick_tier {
+            if self.settings.compare_tier != t {
+                self.settings.compare_tier = t;
+                self.settings.save();
+            }
+            choose = Some(None);
+        }
         if let Some(c) = choose {
             self.compare_adding = false;
             self.load_compare(&ctx, c);
@@ -1790,6 +1874,13 @@ impl App {
 
     fn splits_page(&mut self, ui: &mut Ui, _d: &PlayerData) {
         let Some(a) = &self.analysis else { return };
+        let missing = self.compare_season().map(|s| self.baseline.get(s).no_steps.len()).unwrap_or(0);
+        if self.steps_on_top {
+            let mut pick = self.step_split;
+            ui.label(RichText::new(self.compare_label()).color(theme::DIM));
+            step_breakdown(ui, a, &mut pick, &self.table_target(), missing);
+            return;
+        }
         heading(ui, "Split performance");
         ui.label(RichText::new(self.compare_label()).color(theme::DIM));
         ui.add_space(6.0);
@@ -1825,6 +1916,10 @@ impl App {
         ui.add_space(12.0);
         let t = self.table_target();
         card(ui, |ui| split_table(ui, "splits", &a.splits, self.mode == Mode::Public && !t.player, &t));
+        ui.add_space(12.0);
+        let mut pick = self.step_split;
+        step_breakdown(ui, a, &mut pick, &t, if t.player { 0 } else { missing });
+        self.step_split = pick;
         ui.add_space(12.0);
         self.insights(ui);
         ui.add_space(8.0);
@@ -2609,6 +2704,93 @@ fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool, target: &Target) 
                 };
             }
             ui.end_row();
+        }
+    });
+}
+
+fn step_breakdown(ui: &mut Ui, a: &Analysis, pick: &mut SplitKind, target: &Target, missing: usize) {
+    heading(ui, "Step breakdown");
+    ui.label(
+        RichText::new("When each step inside a split usually happens, timed from the start of the split. Where the difference grows is where the time goes.")
+            .color(theme::DIM),
+    );
+    ui.add_space(6.0);
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            for k in SplitKind::ALL {
+                ui.selectable_value(pick, k, k.name());
+            }
+        });
+        ui.add_space(8.0);
+        let t = &a.steps[pick.index()];
+        let has_steps = t.rows.iter().any(|r| r.event.is_some());
+        if !has_steps {
+            let why = if t.mine_runs == 0 && t.others_runs == 0 {
+                "No finished splits here yet.".to_string()
+            } else {
+                format!(
+                    "Nothing happens inside the {} split that the API records (it only logs advancements, and none are usually earned here), so it can't be broken down.",
+                    pick.name()
+                )
+            };
+            ui.label(RichText::new(why).color(theme::DIM));
+            return;
+        }
+        egui::Grid::new("steps").striped(true).spacing([20.0, 7.0]).show(ui, |ui| {
+            let happens = format!("Happens (you / {})", if target.player { "them" } else { "rank" });
+            for h in ["Step", "You", target.name.as_str(), "Difference", "Since last step", happens.as_str()] {
+                ui.label(RichText::new(h).color(theme::DIM));
+            }
+            ui.end_row();
+            let mut prev = Some(0.0);
+            for r in &t.rows {
+                let name = match &r.event {
+                    Some(e) => crate::splits::step_label(e),
+                    None => format!("{} done", pick.name()),
+                };
+                let usual = r.usual();
+                let label = if usual { RichText::new(name).font(theme::bold(14.0)) } else { RichText::new(format!("{name} (sometimes)")).color(theme::DIM) };
+                match &r.event {
+                    Some(e) if usual => ui.label(label).on_hover_text(e.as_str()),
+                    Some(e) => ui.label(label).on_hover_text(format!("{e}
+Only happens in some of these splits, so its time isn't chained with the usual steps")),
+                    None => ui.label(label).on_hover_text("Median split time"),
+                };
+                let mine = RichText::new(opt(r.mine, fmt::time_f));
+                ui.label(if usual { mine.font(theme::bold(15.0)) } else { mine.color(theme::DIM) });
+                ui.label(opt(r.others, fmt::time_f));
+                let d = r.diff();
+                match d {
+                    Some(d) => ui.label(RichText::new(fmt::delta(d)).color(diff_colour(d / 10_000.0, true))),
+                    None => ui.label("–"),
+                };
+                match (d, prev) {
+                    (Some(d), Some(p)) if usual => ui
+                        .label(RichText::new(fmt::delta(d - p)).color(diff_colour((d - p) / 10_000.0, true)))
+                        .on_hover_text("How much the difference grew (or shrank) since the step above: time lost or gained between the two"),
+                    _ => ui.label("–"),
+                };
+                if usual && d.is_some() {
+                    prev = d;
+                }
+                let share = |s: Option<f64>| opt(s, fmt::pct);
+                ui.label(format!("{} / {}", share(r.mine_share), share(r.others_share)));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        let mut notes = vec![format!(
+            "Medians from {} of your finished {} splits and {} of {}. A step's time only counts the splits it happened in. \"Since last step\" follows the usual steps (in 60%+ of both sides' splits). Each advancement fires once per seed, so \"First blaze rod\" is the first rod only.",
+            t.mine_runs,
+            pick.name(),
+            t.others_runs,
+            if target.player { target.name.clone() } else { "the comparison group's".to_string() },
+        )];
+        if missing > 0 {
+            notes.push(format!("Still adding step times to the comparison data in the background ({missing} matches left); the rank's side fills in as it goes."));
+        }
+        for n in notes {
+            ui.label(RichText::new(n).size(12.5).color(theme::DIM));
         }
     });
 }

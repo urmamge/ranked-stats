@@ -42,6 +42,37 @@ fn tier_index(elo: Option<i32>) -> Option<usize> {
 }
 
 /// Ranks with a player in this match (a match counts towards each).
+impl SeasonData {
+    /// Adds a match, or swaps in a re-download that has steps for one saved without them.
+    fn insert(&mut self, id: u64, runs: Vec<Run>) {
+        let has_steps = runs.iter().all(|r| r.steps.is_some());
+        if self.seen.insert(id) {
+            self.matches += 1;
+            for (i, has) in tiers_of_runs(&runs).into_iter().enumerate() {
+                self.per_tier[i] += has as usize;
+            }
+            self.pos.insert(id, (self.runs.len(), runs.len()));
+            if !has_steps {
+                self.no_steps.push(id);
+            }
+            self.runs.extend(runs);
+        } else if has_steps
+            && let Some(&(start, n)) = self.pos.get(&id)
+            && self.runs[start..start + n].iter().any(|r| r.steps.is_none())
+        {
+            if n == runs.len() {
+                self.runs.splice(start..start + n, runs);
+            } else {
+                // can't happen (same match), but never shift the other matches' positions
+                for r in &mut self.runs[start..start + n] {
+                    r.steps = Some(Vec::new());
+                }
+            }
+            self.no_steps.retain(|&x| x != id);
+        }
+    }
+}
+
 fn tiers_of_runs(runs: &[Run]) -> [bool; 6] {
     let mut t = [false; 6];
     for r in runs {
@@ -59,6 +90,10 @@ pub struct SeasonData {
     /// Matches per rank (Coal..Netherite).
     pub per_tier: [usize; 6],
     seen: HashSet<u64>,
+    /// Where each match's runs are in `runs` (start, count), to swap in a re-download.
+    pos: HashMap<u64, (usize, usize)>,
+    /// Matches saved before steps were recorded, in the order they were collected.
+    pub no_steps: Vec<u64>,
     cursor: Option<u64>,
     /// 0 = first walk through the season, 1 = the gap-filling pass.
     pass: u8,
@@ -123,14 +158,8 @@ impl Baseline {
         let mut d = SeasonData::default();
         if let Ok(text) = std::fs::read_to_string(self.file(season)) {
             for line in text.lines() {
-                if let Ok(l) = serde_json::from_str::<Line>(line)
-                    && d.seen.insert(l.id)
-                {
-                    d.matches += 1;
-                    for (i, has) in tiers_of_runs(&l.runs).into_iter().enumerate() {
-                        d.per_tier[i] += has as usize;
-                    }
-                    d.runs.extend(l.runs);
+                if let Ok(l) = serde_json::from_str::<Line>(line) {
+                    d.insert(l.id, l.runs);
                 }
             }
         }
@@ -152,14 +181,7 @@ impl Baseline {
         }
         let mut seasons = self.seasons.lock().unwrap();
         let cur = seasons.entry(season).or_default();
-        let d = make_mut(cur);
-        if d.seen.insert(id) {
-            d.matches += 1;
-            for (i, has) in tiers_of_runs(&runs).into_iter().enumerate() {
-                d.per_tier[i] += has as usize;
-            }
-            d.runs.extend(runs);
-        }
+        make_mut(cur).insert(id, runs);
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -174,6 +196,55 @@ impl Baseline {
         }
         std::fs::create_dir_all(&self.dir).ok();
         let _ = std::fs::write(self.state_file(season), serde_json::to_vec(&State { cursor, done, pass }).unwrap());
+    }
+
+    /// Once the sample is big enough: re-download one match saved before steps were recorded.
+    /// Returns false when there's nothing to do.
+    fn backfill_one(&self, api: &Api, season: u32, d: &SeasonData, failed: &mut HashMap<u64, u8>) -> bool {
+        let Some(&id) = d.no_steps.iter().find(|id| failed.get(id).is_none_or(|&n| n < 3)) else {
+            return false;
+        };
+        if self.busy.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+            return true;
+        }
+        let left = d.no_steps.len();
+        if let Some(b) = api.budget()
+            && too_low(&b)
+        {
+            let secs = b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs();
+            self.set_status(format!(
+                "Comparison data (S{season}): adding step times, {left} matches left, paused {}:{:02} for the API limit",
+                secs / 60,
+                secs % 60
+            ));
+            std::thread::sleep(Duration::from_secs(5));
+            return true;
+        }
+        if left.is_multiple_of(10) {
+            self.set_status(format!("Comparison data (S{season}): adding step times, {left} matches left"));
+        }
+        match api.match_detail_uncached(id) {
+            Ok(m) => {
+                let runs: Vec<Run> = if m.timelines.is_empty() {
+                    // nothing to read steps from: keep the saved runs, marked as done
+                    let (start, n) = d.pos[&id];
+                    d.runs[start..start + n].iter().cloned().map(|mut r| {
+                        r.steps = Some(Vec::new());
+                        r
+                    }).collect()
+                } else {
+                    m.players.iter().map(|p| Run::from_match(&m, &p.uuid)).collect()
+                };
+                self.add(season, id, runs);
+            }
+            Err(_) => {
+                *failed.entry(id).or_default() += 1;
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        true
     }
 
     /// "Netherite 340/1500, Diamond 900/1500" for ranks still short.
@@ -198,6 +269,8 @@ impl Baseline {
 
     /// Runs forever on its own thread.
     pub fn crawl(self: Arc<Self>, api: Arc<Api>, names: Arc<crate::names::Names>, wake: impl Fn() + Send + 'static) {
+        // matches whose re-download failed this session (tried 3 times)
+        let mut failed: HashMap<u64, u8> = HashMap::new();
         loop {
             let Some((season, target)) = *self.want.lock().unwrap() else {
                 std::thread::sleep(Duration::from_secs(1));
@@ -206,9 +279,13 @@ impl Baseline {
             let d = self.get(season);
             let needs = |d: &SeasonData| -> [bool; 6] { std::array::from_fn(|i| d.per_tier[i] < target[i]) };
             if d.done || !needs(&d).iter().any(|n| *n) {
-                self.set_status(String::new());
-                wake();
-                std::thread::sleep(Duration::from_secs(5));
+                if !self.backfill_one(&api, season, &d, &mut failed) {
+                    self.set_status(String::new());
+                    wake();
+                    std::thread::sleep(Duration::from_secs(5));
+                } else {
+                    wake();
+                }
                 continue;
             }
             if self.busy.load(Ordering::Relaxed) > 0 {
@@ -306,6 +383,8 @@ fn make_mut(this: &mut Arc<SeasonData>) -> &mut SeasonData {
             matches: old.matches,
             per_tier: old.per_tier,
             seen: old.seen.clone(),
+            pos: old.pos.clone(),
+            no_steps: old.no_steps.clone(),
             cursor: old.cursor,
             pass: old.pass,
             done: old.done,
@@ -325,6 +404,26 @@ mod tests {
         let d = super::SeasonData { per_tier: [10, 0, 3000, 900, 1500, 340], ..Default::default() };
         let s = super::Baseline::short_list(&d, &[750, 1000, 3000, 1000, 1500, 1500]);
         assert_eq!(s, "Netherite 340/1500, Emerald 900/1000, Iron 0/1000, +1 more");
+    }
+
+    #[test]
+    fn a_redownload_with_steps_replaces_the_old_runs_in_place() {
+        use crate::stats::{Run, Step};
+        let run = |e, steps: Option<Vec<Step>>| Run { elo: Some(e), steps, ..Default::default() };
+        let mut d = super::SeasonData::default();
+        d.insert(1, vec![run(1000, None), run(1100, None)]);
+        d.insert(2, vec![run(2000, Some(vec![])), run(2100, Some(vec![]))]);
+        assert_eq!(d.no_steps, vec![1]);
+        let step = Step { i: 0, v: "story.smelt_iron".into(), t: 25_000 };
+        d.insert(1, vec![run(1000, Some(vec![step.clone()])), run(1100, Some(vec![]))]);
+        assert!(d.no_steps.is_empty());
+        assert_eq!(d.matches, 2);
+        assert_eq!(d.runs.len(), 4);
+        assert_eq!(d.runs[0].steps.as_deref(), Some(&[step][..]));
+        // the other match is untouched, and a repeat download changes nothing
+        assert_eq!(d.runs[2].elo, Some(2000));
+        d.insert(2, vec![run(9999, Some(vec![])), run(9999, Some(vec![]))]);
+        assert_eq!(d.runs[2].elo, Some(2000));
     }
 
     #[test]
