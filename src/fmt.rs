@@ -100,6 +100,12 @@ pub fn date(unix: i64) -> String {
     }
 }
 
+/// Always with the year.
+pub fn full_date(unix: i64) -> String {
+    let (y, m, d, _, _) = local(unix);
+    format!("{d} {} {y}", MONTHS[m as usize - 1])
+}
+
 pub fn date_time(unix: i64) -> String {
     let (_, _, _, h, mi) = local(unix);
     format!("{} {h:02}:{mi:02}", date(unix))

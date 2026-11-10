@@ -82,6 +82,10 @@ pub struct Match {
     pub forfeited: bool,
     #[serde(default)]
     pub decayed: bool,
+    /// What finishing means: "ANY" is a full run (ranked is always this); private rooms can
+    /// be set to e.g. "ENTER_NETHER", where a "completion" is just entering the nether.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     #[serde(default)]
     pub changes: Vec<Change>,
     #[serde(default)]
@@ -114,6 +118,19 @@ impl Match {
     }
     pub fn completion_for(&self, uuid: &str) -> Option<u64> {
         self.completions.iter().find(|c| c.uuid == uuid).map(|c| c.time)
+    }
+    /// A full any% run (not a room with a shorter goal like Enter Nether).
+    pub fn is_full_run(&self) -> bool {
+        self.category.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("ANY"))
+    }
+    /// Finish time of a real, complete run: what best times and averages are built from.
+    /// A win by the other player forfeiting isn't a completion, so it never counts.
+    pub fn finish_for(&self, uuid: &str) -> Option<u64> {
+        if self.is_full_run() { self.completion_for(uuid) } else { None }
+    }
+    /// "Enter Nether" etc. for rooms that aren't a full run.
+    pub fn category_label(&self) -> Option<String> {
+        (!self.is_full_run()).then(|| crate::stats::pretty_type(self.category.as_deref().unwrap_or_default()))
     }
 }
 

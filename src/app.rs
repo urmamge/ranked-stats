@@ -75,6 +75,13 @@ struct Stat {
     hint: &'static str,
 }
 
+/// When they first played MCSR Ranked. (Minecraft account creation dates aren't public:
+/// Mojang stopped giving them out, so this is the closest there is.)
+fn joined_stat(pr: &model::Profile) -> Stat {
+    let f = pr.timestamp.first_online;
+    st("Joined Ranked", opt(f, fmt::full_date), f.map(|x| x as f64), 0, "First time this account played MCSR Ranked")
+}
+
 fn st(label: &'static str, text: String, num: Option<f64>, better: i8, hint: &'static str) -> Stat {
     Stat { label, text, num, better, hint }
 }
@@ -1217,50 +1224,62 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let handles: Vec<(PlayerHandle, bool)> =
-                [self.player.clone().map(|p| (p, false)), self.compare.clone().map(|p| (p, true))].into_iter().flatten().collect();
-            for (p, is_compare) in &handles {
-                let d = p.data.lock().unwrap();
-                if *is_compare && d.done && d.notice.is_none() && d.error.is_none() {
-                    continue;
-                }
-                if *is_compare {
-                    ui.label(RichText::new(format!("Comparing with {}:", d.name)).color(theme::DIM));
-                }
-                let busy = !d.done && d.confirm.is_none();
-                if let Some(until) = d.waiting_until {
-                    let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
-                    ui.spinner();
-                    ui.label(RichText::new(format!("API limit reached: carrying on in {}:{:02}", secs / 60, secs % 60)).color(theme::WARN));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                } else if let Some(pr) = &d.progress {
-                    ui.spinner();
-                    ui.label(RichText::new(pr).color(theme::DIM));
-                }
-                if busy && ui.small_button("Cancel").on_hover_text("Stop downloading; the comparison data carries on").clicked() {
-                    p.ctl.cancel.store(true, Ordering::Relaxed);
-                }
-                if let Some(n) = &d.notice {
-                    ui.label(RichText::new(n).color(theme::WARN));
-                }
-                if let Some(e) = &d.error {
-                    ui.label(RichText::new(e).color(theme::BAD));
-                }
+        // Right side first, so the left side gets what's left over and is cut short (full text
+        // on hover) instead of drawing over it.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let s = self.baseline.status.lock().unwrap().clone();
+            let right = if s.is_empty() {
+                self.compare_season().map(|season| format!("Comparison data: {} S{season} ranked matches", self.baseline.get(season).matches))
+            } else {
+                Some(s)
+            };
+            if let Some(r) = right {
+                ui.add(egui::Label::new(RichText::new(r).color(theme::DIM)).truncate());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let s = self.baseline.status.lock().unwrap().clone();
-                if s.is_empty() {
-                    if let Some(season) = self.compare_season() {
-                        let b = self.baseline.get(season);
-                        ui.label(RichText::new(format!("Comparison data: {} S{season} ranked matches", b.matches)).color(theme::DIM));
-                    }
-                } else {
-                    ui.label(RichText::new(s).color(theme::DIM));
-                }
-                let _ = self.baseline.version.load(Ordering::Relaxed);
-            });
+            let _ = self.baseline.version.load(Ordering::Relaxed);
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.status_left(ui));
         });
+    }
+
+    fn status_left(&mut self, ui: &mut Ui) {
+        let handles: Vec<(PlayerHandle, bool)> =
+            [self.player.clone().map(|p| (p, false)), self.compare.clone().map(|p| (p, true))].into_iter().flatten().collect();
+        let mut shown_notice: Option<String> = None;
+        for (p, is_compare) in &handles {
+            let d = p.data.lock().unwrap();
+            // The compared player's notice is usually the same rate-limit message: say it once.
+            let notice = d.notice.clone().filter(|n| shown_notice.as_ref() != Some(n));
+            let busy = !d.done && d.confirm.is_none();
+            if *is_compare && d.done && notice.is_none() && d.error.is_none() {
+                continue;
+            }
+            if *is_compare {
+                ui.label(RichText::new(format!("Comparing with {}:", d.name)).color(theme::DIM));
+            }
+            if let Some(until) = d.waiting_until {
+                let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                ui.spinner();
+                ui.add(egui::Label::new(RichText::new(format!("API limit reached: carrying on in {}:{:02}", secs / 60, secs % 60)).color(theme::WARN)).truncate());
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            } else if let Some(pr) = &d.progress {
+                ui.spinner();
+                ui.add(egui::Label::new(RichText::new(pr).color(theme::DIM)).truncate());
+            }
+            if busy && ui.small_button("Cancel").on_hover_text("Stop downloading; the comparison data carries on").clicked() {
+                p.ctl.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(n) = &notice {
+                ui.add(egui::Label::new(RichText::new(n).color(theme::WARN)).truncate());
+            }
+            if let Some(e) = &d.error {
+                ui.add(egui::Label::new(RichText::new(e).color(theme::BAD)).truncate());
+            }
+            if notice.is_some() {
+                shown_notice = notice;
+            }
+            ui.add_space(12.0);
+        }
     }
 
     fn nav(&mut self, ui: &mut Ui) {
@@ -1514,16 +1533,18 @@ impl App {
             st("Best win streak", t.highest_ws.ranked.unwrap_or(0).to_string(), n(t.highest_ws.ranked), 1, ""),
             st("Playtime", format!("{playtime_h:.1} h"), Some(playtime_h), 0, ""),
             st("Playtime / day", opt(per_day, |m| format!("{m:.1} min")), per_day, 0, "Since first playing ranked"),
+            joined_stat(pr),
         ]
     }
 
-    fn private_stats(&self, ms: &[&MyMatch], uuid: &str) -> Vec<Stat> {
+    fn private_stats(&self, ms: &[&MyMatch], pr: &model::Profile) -> Vec<Stat> {
+        let uuid = pr.uuid.as_str();
         let n = ms.len();
-        let finishes: Vec<u64> = ms.iter().filter_map(|m| m.m.completion_for(uuid)).collect();
+        let finishes: Vec<u64> = ms.iter().filter_map(|m| m.m.finish_for(uuid)).collect();
         let clean: Vec<u64> = ms
             .iter()
             .filter(|m| m.deaths() == 0 && !m.mine.iter().any(|s| s.attempt > 0))
-            .filter_map(|m| m.m.completion_for(uuid))
+            .filter_map(|m| m.m.finish_for(uuid))
             .collect();
         let deaths: u32 = ms.iter().map(|m| m.deaths()).sum();
         let death_resets: u32 = ms.iter().map(|m| m.death_resets()).sum();
@@ -1544,6 +1565,7 @@ impl App {
             st("Death resets / match", opt(per(death_resets as usize), |x| format!("{x:.2}")), per(death_resets as usize), 0, "Dying on purpose after setting your spawn; not counted as deaths"),
             st("Playtime", format!("{:.1} h", playtime as f64 / 3_600_000.0), None, 0, "Time spent in these matches"),
             st("Last played", opt(ms.first().map(|m| m.m.date), fmt::ago), None, 0, ""),
+            joined_stat(pr),
         ]
     }
 
@@ -1606,7 +1628,6 @@ impl App {
     fn overview_page(&mut self, ui: &mut Ui, d: &PlayerData) {
         let pr = d.profile.as_ref().unwrap();
         let ms = self.mode_matches(d);
-        let uuid = pr.uuid.as_str();
         let target = if self.comparing_player() { self.compare_data() } else { None };
         let tg = target.as_ref().map(|t| t.lock().unwrap());
         let their_pr = tg.as_ref().and_then(|t| t.profile.clone());
@@ -1626,9 +1647,9 @@ impl App {
             }
             Mode::Private => {
                 heading(ui, &format!("Private rooms · {}", self.settings.period.label()));
-                let mine = self.private_stats(&ms, uuid);
+                let mine = self.private_stats(&ms, pr);
                 let theirs = match (&their_ms, &their_pr) {
-                    (Some(t), Some(p)) => Some(self.private_stats(t, &p.uuid)),
+                    (Some(t), Some(p)) => Some(self.private_stats(t, p)),
                     _ => None,
                 };
                 card(ui, |ui| self.stat_section(ui, "priv", mine, theirs));
@@ -1886,7 +1907,10 @@ impl App {
                         Outcome::Finished => ("Finished", theme::GOOD),
                         Outcome::Unfinished => ("Didn't finish", theme::DIM),
                     };
-                    ui.label(RichText::new(txt).color(col));
+                    match m.m.category_label() {
+                        Some(c) => ui.label(RichText::new(format!("{txt} ({c})")).color(col)).on_hover_text("Room goal wasn't a full run, so this time isn't used for bests or averages"),
+                        None => ui.label(RichText::new(txt).color(col)),
+                    };
                     let fin = m.m.completion_for(&uuid);
                     ui.label(match fin {
                         Some(t) => RichText::new(fmt::time(t)).font(theme::bold(14.0)),
@@ -2476,7 +2500,7 @@ fn graph_points(ms: &[&MyMatch], uuid: &str, metric: Metric, rules: Rules) -> (V
                 }
             }
             Metric::Finish => {
-                if let Some(t) = m.m.completion_for(uuid) {
+                if let Some(t) = m.m.finish_for(uuid) {
                     let died = m.deaths() > 0;
                     if died && rules.exclude_deaths { &mut dropped } else { &mut kept }.push((date, t as f64));
                 }
