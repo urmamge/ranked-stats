@@ -12,6 +12,12 @@ pub enum TierChoice {
     Tier(Tier),
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Favourite {
+    pub name: String,
+    pub uuid: String,
+}
+
 /// Which matches the player pages use.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Period {
@@ -54,8 +60,14 @@ pub struct Settings {
     pub compare_tier: TierChoice,
     /// None = the current season once it's 3 weeks old, the last one before that.
     pub compare_season: Option<u32>,
-    /// Ranked matches to collect for comparison data.
-    pub baseline_target: usize,
+    /// Comparison matches to collect for your own rank.
+    pub sample_mine: usize,
+    /// Comparison matches to collect for each rank, Coal..Netherite (your own rank uses
+    /// `sample_mine` instead).
+    pub sample_ranks: [usize; 6],
+    /// Your rank (from the default player's Elo), remembered for the collector.
+    pub my_tier: Option<Tier>,
+    pub favourites: Vec<Favourite>,
     /// Last known (current season, when it started: the previous season's end), for when the API
     /// can't be reached.
     pub season_started: Option<(u32, i64)>,
@@ -71,7 +83,10 @@ impl Default for Settings {
             private_rules: Rules { exclude_deaths: true, drop_outliers: true },
             compare_tier: TierChoice::Auto,
             compare_season: None,
-            baseline_target: 3000,
+            sample_mine: 3000,
+            sample_ranks: [750, 1000, 1000, 1000, 1500, 1500],
+            my_tier: None,
+            favourites: vec![],
             season_started: None,
         }
     }

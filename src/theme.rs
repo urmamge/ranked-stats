@@ -10,6 +10,8 @@ pub const ACCENT: Color32 = Color32::from_rgb(170, 140, 255);
 pub const GOOD: Color32 = Color32::from_rgb(98, 214, 132);
 pub const BAD: Color32 = Color32::from_rgb(255, 112, 112);
 pub const WARN: Color32 = Color32::from_rgb(255, 196, 92);
+/// The player you're comparing with.
+pub const THEM: Color32 = Color32::from_rgb(255, 150, 70);
 
 /// Ranked Cards' percentile colours: grey, pale, blue, green, bright blue, gold.
 pub fn percentile_colour(p: f64) -> Color32 {
@@ -96,6 +98,13 @@ pub fn fonts(ctx: &egui::Context) {
     } else {
         let p = defs.families[&FontFamily::Proportional].clone();
         defs.families.insert(FontFamily::Name("bold".into()), p);
+    }
+    // symbols Segoe UI lacks (★ ☆ ✕), from Segoe UI Symbol
+    if let Ok(b) = std::fs::read(dir.join("seguisym.ttf")) {
+        defs.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(b)));
+        for fam in [FontFamily::Proportional, FontFamily::Name("bold".into())] {
+            defs.families.entry(fam).or_default().push("symbols".into());
+        }
     }
     ctx.set_fonts(defs);
 }

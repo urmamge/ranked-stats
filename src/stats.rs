@@ -297,8 +297,8 @@ pub struct MyMatch {
     pub m: Match,
     pub mine: Vec<Split>,
     pub run: Run,
-    /// First opponent's splits (ranked matches have exactly one).
-    pub opp: Option<(String, Vec<Split>)>,
+    /// Every other player's (uuid, splits): one in ranked, any number in private rooms.
+    pub opps: Vec<(String, Vec<Split>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -315,11 +315,11 @@ impl MyMatch {
     pub fn new(m: Match, uuid: &str) -> MyMatch {
         let mine = splits::compute_splits(&m, uuid);
         let run = Run::from_splits(&m, uuid, &mine);
-        let opp = m
+        let opps = m
             .opponents(uuid)
-            .next()
-            .map(|p| (p.uuid.clone(), splits::compute_splits(&m, &p.uuid)));
-        MyMatch { m, mine, run, opp }
+            .map(|p| (p.uuid.clone(), splits::compute_splits(&m, &p.uuid)))
+            .collect();
+        MyMatch { m, mine, run, opps }
     }
 
     pub fn outcome(&self, uuid: &str) -> Outcome {
@@ -346,7 +346,7 @@ impl MyMatch {
     }
 }
 
-/// Head to head per split: your first time through a split minus your opponent's.
+/// Head to head per split: your first time through a split minus each opponent's.
 #[derive(Clone, Debug, Default)]
 pub struct HeadToHead {
     pub timesaves: Vec<i64>,
@@ -372,13 +372,15 @@ fn first_finished(s: &[Split], k: SplitKind) -> Option<u64> {
 pub fn head_to_head(matches: &[&MyMatch], k: SplitKind) -> HeadToHead {
     let mut h = HeadToHead::default();
     for m in matches {
-        let Some((_, opp)) = &m.opp else { continue };
-        let (Some(a), Some(b)) = (first_finished(&m.mine, k), first_finished(opp, k)) else { continue };
-        let save = a as i64 - b as i64;
-        if save < 0 {
-            h.wins += 1;
+        let Some(a) = first_finished(&m.mine, k) else { continue };
+        for (_, opp) in &m.opps {
+            let Some(b) = first_finished(opp, k) else { continue };
+            let save = a as i64 - b as i64;
+            if save < 0 {
+                h.wins += 1;
+            }
+            h.timesaves.push(save);
         }
-        h.timesaves.push(save);
     }
     h
 }

@@ -1,8 +1,14 @@
 //! Comparison data: other players' splits from a sample of ranked matches. Ranked Cards
 //! downloads every ranked match of a season; at 500 API requests per 10 minutes that's not an
-//! option for a desktop app, so this collects a sample in the background (a few thousand
-//! matches, newest first, skipping ahead between pages so it spans more of the season) and
-//! keeps it on disk. It only uses requests the API says are spare.
+//! option for a desktop app, so this collects a sample in the background and keeps it on disk,
+//! using only requests the API says are spare.
+//!
+//! Each rank has its own target (more for your own rank and the top ranks). Match lists
+//! (100 per request) already carry both players' Elo, so the crawler only downloads matches
+//! for ranks that still need more: a rare rank like Netherite costs list requests, not
+//! downloads. It walks the season newest to oldest; if ranks are still short at the start of
+//! the season, it makes one more pass from the newest match to fill the gaps left by older
+//! versions (which skipped ahead between pages).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -14,7 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::api::Api;
-use crate::stats::Run;
+use crate::stats::{Run, Tier};
 
 /// Requests left for lookups at the start of a 10-minute window. The reserve shrinks as the
 /// reset gets closer (it'd be wasted otherwise), down to `MIN_RESERVE` in the last minute.
@@ -30,15 +36,32 @@ fn too_low(b: &crate::api::Budget) -> bool {
     let secs = b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs();
     b.remaining < reserve(secs)
 }
-/// Match ids to skip after each page of 100, so the sample isn't all from one evening.
-const JUMP: u64 = 3000;
+fn tier_index(elo: Option<i32>) -> Option<usize> {
+    let e = elo?;
+    Some(Tier::ALL.iter().position(|t| *t == Tier::of(e)).unwrap())
+}
+
+/// Ranks with a player in this match (a match counts towards each).
+fn tiers_of_runs(runs: &[Run]) -> [bool; 6] {
+    let mut t = [false; 6];
+    for r in runs {
+        if let Some(i) = tier_index(r.elo) {
+            t[i] = true;
+        }
+    }
+    t
+}
 
 #[derive(Default)]
 pub struct SeasonData {
     pub runs: Vec<Run>,
     pub matches: usize,
+    /// Matches per rank (Coal..Netherite).
+    pub per_tier: [usize; 6],
     seen: HashSet<u64>,
     cursor: Option<u64>,
+    /// 0 = first walk through the season, 1 = the gap-filling pass.
+    pass: u8,
     pub done: bool,
 }
 
@@ -46,6 +69,8 @@ pub struct SeasonData {
 struct State {
     cursor: Option<u64>,
     done: bool,
+    #[serde(default)]
+    pass: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,8 +82,8 @@ struct Line {
 pub struct Baseline {
     dir: PathBuf,
     pub seasons: Mutex<HashMap<u32, Arc<SeasonData>>>,
-    /// (season, target number of matches) the crawler works on.
-    pub want: Mutex<Option<(u32, usize)>>,
+    /// (season, matches wanted per rank Coal..Netherite) the crawler works on.
+    pub want: Mutex<Option<(u32, [usize; 6])>>,
     /// Foreground loads in progress; the crawler waits while this is non-zero.
     pub busy: AtomicUsize,
     pub status: Mutex<String>,
@@ -102,6 +127,9 @@ impl Baseline {
                     && d.seen.insert(l.id)
                 {
                     d.matches += 1;
+                    for (i, has) in tiers_of_runs(&l.runs).into_iter().enumerate() {
+                        d.per_tier[i] += has as usize;
+                    }
                     d.runs.extend(l.runs);
                 }
             }
@@ -111,6 +139,7 @@ impl Baseline {
         {
             d.cursor = s.cursor;
             d.done = s.done;
+            d.pass = s.pass;
         }
         d
     }
@@ -126,21 +155,40 @@ impl Baseline {
         let d = make_mut(cur);
         if d.seen.insert(id) {
             d.matches += 1;
+            for (i, has) in tiers_of_runs(&runs).into_iter().enumerate() {
+                d.per_tier[i] += has as usize;
+            }
             d.runs.extend(runs);
         }
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn save_state(&self, season: u32, cursor: Option<u64>, done: bool) {
+    fn save_state(&self, season: u32, cursor: Option<u64>, pass: u8, done: bool) {
         {
             let mut seasons = self.seasons.lock().unwrap();
             let cur = seasons.entry(season).or_default();
             let d = make_mut(cur);
             d.cursor = cursor;
+            d.pass = pass;
             d.done = done;
         }
         std::fs::create_dir_all(&self.dir).ok();
-        let _ = std::fs::write(self.state_file(season), serde_json::to_vec(&State { cursor, done }).unwrap());
+        let _ = std::fs::write(self.state_file(season), serde_json::to_vec(&State { cursor, done, pass }).unwrap());
+    }
+
+    /// "Netherite 340/1500, Diamond 900/1500" for ranks still short.
+    fn short_list(d: &SeasonData, target: &[usize; 6]) -> String {
+        let mut short: Vec<String> = (0..6)
+            .rev()
+            .filter(|&i| d.per_tier[i] < target[i])
+            .map(|i| format!("{} {}/{}", Tier::ALL[i].name(), d.per_tier[i], target[i]))
+            .collect();
+        if short.len() > 3 {
+            let n = short.len() - 3;
+            short.truncate(3);
+            short.push(format!("+{n} more"));
+        }
+        short.join(", ")
     }
 
     fn set_status(&self, s: impl Into<String>) {
@@ -149,14 +197,15 @@ impl Baseline {
     }
 
     /// Runs forever on its own thread.
-    pub fn crawl(self: Arc<Self>, api: Arc<Api>, wake: impl Fn() + Send + 'static) {
+    pub fn crawl(self: Arc<Self>, api: Arc<Api>, names: Arc<crate::names::Names>, wake: impl Fn() + Send + 'static) {
         loop {
             let Some((season, target)) = *self.want.lock().unwrap() else {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             };
             let d = self.get(season);
-            if d.done || d.matches >= target {
+            let needs = |d: &SeasonData| -> [bool; 6] { std::array::from_fn(|i| d.per_tier[i] < target[i]) };
+            if d.done || !needs(&d).iter().any(|n| *n) {
                 self.set_status(String::new());
                 wake();
                 std::thread::sleep(Duration::from_secs(5));
@@ -171,17 +220,22 @@ impl Baseline {
             {
                 let secs = b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs();
                 self.set_status(format!(
-                    "Comparison data: {}/{} S{season} matches, paused {}:{:02} for the API limit",
-                    d.matches, target, secs / 60, secs % 60
+                    "Comparison data (S{season}): {}, paused {}:{:02} for the API limit",
+                    Self::short_list(&d, &target),
+                    secs / 60,
+                    secs % 60
                 ));
                 wake();
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
-            self.set_status(format!("Collecting comparison data: {}/{} S{season} matches", d.matches, target));
+            self.set_status(format!("Collecting comparison data (S{season}): {}", Self::short_list(&d, &target)));
             wake();
             let page = match api.ranked_matches(season, d.cursor) {
-                Ok(p) => p,
+                Ok(p) => {
+                    names.add_matches(&p);
+                    p
+                }
                 Err(e) => {
                     self.set_status(format!("Comparison data: {e}"));
                     wake();
@@ -190,12 +244,27 @@ impl Baseline {
                 }
             };
             if page.is_empty() {
-                self.save_state(season, d.cursor, true);
+                // reached the start of the season: one more pass from the newest match fills
+                // the gaps older versions left; after that, this season has no more to give
+                if d.pass == 0 {
+                    self.save_state(season, None, 1, false);
+                } else {
+                    self.save_state(season, d.cursor, d.pass, true);
+                }
                 continue;
             }
             let oldest = page.iter().map(|m| m.id).min().unwrap();
             for summary in page {
                 if summary.decayed || summary.players.len() != 2 || self.get(season).seen.contains(&summary.id) {
+                    continue;
+                }
+                // only download matches for ranks that still need more
+                let want_now = needs(&self.get(season));
+                let wanted = summary.players.iter().any(|p| {
+                    let elo = summary.change_for(&p.uuid).and_then(|c| c.elo).or(p.elo);
+                    tier_index(elo).is_some_and(|i| want_now[i])
+                });
+                if !wanted {
                     continue;
                 }
                 // keep the reserve for lookups while working through the page
@@ -217,15 +286,13 @@ impl Baseline {
                 }
                 let d = self.get(season);
                 if d.matches % 10 == 0 {
-                    self.set_status(format!("Collecting comparison data: {}/{} S{season} matches", d.matches, target));
+                    self.set_status(format!("Collecting comparison data (S{season}): {}", Self::short_list(&d, &target)));
                     wake();
-                }
-                if d.matches >= target {
-                    break;
                 }
                 std::thread::sleep(Duration::from_millis(120));
             }
-            self.save_state(season, Some(oldest.saturating_sub(JUMP)), false);
+            let d = self.get(season);
+            self.save_state(season, Some(oldest), d.pass, false);
         }
     }
 }
@@ -237,8 +304,10 @@ fn make_mut(this: &mut Arc<SeasonData>) -> &mut SeasonData {
         *this = Arc::new(SeasonData {
             runs: old.runs.clone(),
             matches: old.matches,
+            per_tier: old.per_tier,
             seen: old.seen.clone(),
             cursor: old.cursor,
+            pass: old.pass,
             done: old.done,
         });
     }
@@ -247,6 +316,17 @@ fn make_mut(this: &mut Arc<SeasonData>) -> &mut SeasonData {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_match_counts_for_each_rank_in_it() {
+        use crate::stats::Run;
+        let run = |e| Run { elo: Some(e), ..Default::default() };
+        assert_eq!(super::tiers_of_runs(&[run(2100), run(1950)]), [false, false, false, false, true, true]);
+        assert_eq!(super::tiers_of_runs(&[run(1000), run(1100)]), [false, false, true, false, false, false]);
+        let d = super::SeasonData { per_tier: [10, 0, 3000, 900, 1500, 340], ..Default::default() };
+        let s = super::Baseline::short_list(&d, &[750, 1000, 3000, 1000, 1500, 1500]);
+        assert_eq!(s, "Netherite 340/1500, Emerald 900/1000, Iron 0/1000, +1 more");
+    }
+
     #[test]
     fn reserve_shrinks_towards_the_reset() {
         assert_eq!(super::reserve(600), 200);

@@ -6,7 +6,9 @@ use eframe::egui::{self, Color32, RichText, Sense, Ui, vec2};
 use crate::api::{Api, Res};
 use crate::baseline::Baseline;
 use crate::charts;
-use crate::config::{Period, Settings, TierChoice};
+use crate::config::{Favourite, Period, Settings, TierChoice};
+use crate::heads::Heads;
+use crate::names::{Known, Names};
 use crate::fmt;
 use crate::loader::{self, Decision, PlayerData, PlayerHandle, Shared};
 use crate::model::{self, Leaderboard, Live, RecordEntry, WeeklyRace};
@@ -55,8 +57,36 @@ enum LbData {
 
 struct Row {
     cat: Cat,
+    /// You against what you're comparing with (players at your rank, or one player).
     cmp: Comparison,
     h2h: Option<HeadToHead>,
+    /// Radar: your percentile and (comparing with a player) theirs, both against players at
+    /// your rank.
+    radar: (Option<f64>, Option<f64>),
+}
+
+/// One stat on the Overview, with how to tell which of two players is better.
+struct Stat {
+    label: &'static str,
+    text: String,
+    num: Option<f64>,
+    /// 1 = higher is better, -1 = lower is better, 0 = neither.
+    better: i8,
+    hint: &'static str,
+}
+
+fn st(label: &'static str, text: String, num: Option<f64>, better: i8, hint: &'static str) -> Stat {
+    Stat { label, text, num, better, hint }
+}
+
+/// State of one search box (the main one, and the one for picking who to compare with).
+#[derive(Default)]
+struct SearchBox {
+    text: String,
+    edited: Option<std::time::Instant>,
+    sel: usize,
+    open: bool,
+    hovered: bool,
 }
 
 #[derive(PartialEq, Clone)]
@@ -69,6 +99,8 @@ struct AnalysisKey {
     tier: Option<Tier>,
     period: Period,
     casual: bool,
+    /// Comparing with this player (name, their matches loaded so far).
+    target: Option<(String, usize)>,
 }
 
 struct Analysis {
@@ -80,14 +112,39 @@ struct Analysis {
     n: usize,
     misc: stats::Misc,
     others_runs: usize,
+    /// Comparing with a player: their matches in this tab and their misc stats.
+    their_n: usize,
+    their_misc: Option<stats::Misc>,
+}
+
+/// Exact-name lookups made while typing in the search box.
+enum Lookup {
+    Pending(Fetch<model::Profile>),
+    Found,
+    NotFound,
+    Failed,
 }
 
 pub struct App {
     api: Arc<Api>,
+    names: Arc<Names>,
+    heads: Heads,
+    lookups: std::collections::HashMap<String, Lookup>,
+    /// Who the player pages compare with: None = players at your rank.
+    compare_to: Option<String>,
+    compare: Option<PlayerHandle>,
+    /// The compared-with player's (name, uuid) once loaded, read once per frame so drawing
+    /// code never has to lock their data a second time (std mutexes aren't re-entrant).
+    compare_info: Option<(String, String)>,
+    open_compare: Option<String>,
+    compare_box: SearchBox,
+    compare_adding: bool,
+    /// Players saved for the current period, refreshed every few seconds.
+    saved: Option<(Period, std::time::Instant, Vec<loader::Saved>)>,
     baseline: Arc<Baseline>,
     settings: Settings,
     draft: Option<Settings>,
-    search: String,
+    search: SearchBox,
     player: Option<PlayerHandle>,
     /// Days typed into the custom period box.
     custom_days: u32,
@@ -124,18 +181,52 @@ impl App {
         let settings = Settings::load();
         let api = Arc::new(Api::new(crate::config::cache_dir()));
         let baseline = Arc::new(Baseline::new(crate::config::data_dir().join("comparison")));
+        let names = Arc::new(Names::load(crate::config::cache_dir().join("names.json")));
         {
             let b = baseline.clone();
             let a = api.clone();
+            let n = names.clone();
             let w = waker(&cc.egui_ctx);
-            std::thread::spawn(move || b.crawl(a, w));
+            std::thread::spawn(move || b.crawl(a, n, w));
+        }
+        {
+            let n = names.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    n.save_if_dirty();
+                }
+            });
         }
         let a = api.clone();
-        let season = loader::fetch(move || a.leaderboard(None), waker(&cc.egui_ctx));
+        // the current leaderboard (needed for the season anyway) also seeds autofill with the
+        // top players
+        let n = names.clone();
+        let season = loader::fetch(
+            move || {
+                let r = a.leaderboard(None);
+                if let Ok(lb) = &r {
+                    let now = fmt::now();
+                    lb.users.iter().for_each(|u| n.add(&u.nickname, &u.uuid, u.elo, now));
+                }
+                r
+            },
+            waker(&cc.egui_ctx),
+        );
         let mut app = App {
             api,
+            names,
+            heads: Heads::new(crate::config::cache_dir().join("heads2")),
+            lookups: std::collections::HashMap::new(),
+            compare_to: None,
+            compare: None,
+            compare_info: None,
+            open_compare: None,
+            compare_box: SearchBox::default(),
+            compare_adding: false,
+            saved: None,
             baseline,
-            search: String::new(),
+            search: SearchBox::default(),
             player: None,
             custom_days: 14,
             season_retry: None,
@@ -173,19 +264,9 @@ impl App {
         app
     }
 
-    fn load_player(&mut self, ctx: &egui::Context, name: String) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        self.search = name.clone();
-        self.selected_match = None;
-        self.analysis = None;
-        if let Some(old) = &self.player {
-            old.ctl.cancel.store(true, Ordering::Relaxed);
-        }
+    fn start_load(&self, ctx: &egui::Context, name: String) -> PlayerHandle {
         let season = self.current_season();
-        self.player = Some(loader::load_player(
+        loader::load_player(
             self.api.clone(),
             self.baseline.clone(),
             loader::LoadArgs {
@@ -196,12 +277,44 @@ impl App {
                 include_casual: self.settings.include_casual,
                 current_season: season.map(|s| s.0),
                 players_dir: crate::config::cache_dir().join("players"),
+                names: self.names.clone(),
             },
             waker(ctx),
-        ));
+        )
+    }
+
+    fn load_player(&mut self, ctx: &egui::Context, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.search.text = name.clone();
+        self.selected_match = None;
+        self.analysis = None;
+        if let Some(old) = &self.player {
+            old.ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        self.player = Some(self.start_load(ctx, name));
         if matches!(self.page, Page::Leaderboard | Page::Race | Page::Live) {
             self.page = Page::Overview;
         }
+    }
+
+    /// Loads someone to compare with (None = back to players at your rank).
+    fn load_compare(&mut self, ctx: &egui::Context, name: Option<String>) {
+        if let Some(old) = &self.compare {
+            old.ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        self.analysis = None;
+        self.compare_to = name.clone().filter(|n| !n.trim().is_empty());
+        self.compare = self.compare_to.clone().map(|n| self.start_load(ctx, n));
+        self.saved = None;
+    }
+
+    /// The compared-with player's data, once their profile is there (doesn't lock it).
+    fn compare_data(&self) -> Option<Shared<PlayerData>> {
+        self.compare_info.as_ref()?;
+        Some(self.compare.as_ref()?.data.clone())
     }
 
     /// (current season number, its start) once known.
@@ -232,6 +345,35 @@ impl App {
     fn reload_player(&mut self) {
         if let Some(p) = &self.player {
             self.open_player = Some(p.data.lock().unwrap().name.clone());
+        }
+        if let Some(name) = &self.compare_to {
+            self.open_compare = Some(name.clone());
+        }
+    }
+
+    /// Matches wanted per rank: your rank gets `sample_mine`.
+    fn sample_targets(&self) -> [usize; 6] {
+        let mut t = self.settings.sample_ranks;
+        if let Some(mine) = self.settings.my_tier {
+            t[Tier::ALL.iter().position(|x| *x == mine).unwrap()] = self.settings.sample_mine;
+        }
+        t
+    }
+
+    /// Your rank = the default player's latest Elo, whenever they're the one loaded.
+    fn remember_my_tier(&mut self) {
+        let Some(p) = &self.player else { return };
+        let Ok(d) = p.data.try_lock() else { return };
+        let Some(pr) = &d.profile else { return };
+        if !pr.nickname.eq_ignore_ascii_case(&self.settings.default_player) {
+            return;
+        }
+        let elo = pr.elo.or_else(|| d.season_elos.last().map(|s| s.1));
+        let tier = elo.map(Tier::of);
+        drop(d);
+        if tier.is_some() && tier != self.settings.my_tier {
+            self.settings.my_tier = tier;
+            self.settings.save();
         }
     }
 
@@ -289,10 +431,19 @@ impl App {
             tier: self.tier_for(d),
             period: self.settings.period,
             casual: self.settings.include_casual,
+            target: self.compare_data().map(|c| {
+                let c = c.lock().unwrap();
+                (c.name.clone(), c.matches.len())
+            }),
         };
         if self.analysis.as_ref().is_some_and(|a| a.key == key) {
             return;
         }
+        let target = self.compare_data();
+        let target_guard = target.as_ref().map(|t| t.lock().unwrap());
+        let theirs_m: Option<Vec<&MyMatch>> = target_guard.as_ref().map(|t| self.mode_matches(t));
+        let theirs: Option<Vec<&Run>> = theirs_m.as_ref().map(|ms| ms.iter().map(|m| &m.run).collect());
+        let their_uuid = target_guard.as_ref().and_then(|t| t.profile.as_ref().map(|p| p.uuid.clone())).unwrap_or_default();
         let uuid = d.profile.as_ref().map(|p| p.uuid.clone()).unwrap_or_default();
         let mine_m = self.mode_matches(d);
         let mine: Vec<&Run> = mine_m.iter().map(|m| &m.run).collect();
@@ -301,26 +452,47 @@ impl App {
             .map(|b| b.runs.iter().filter(|r| key.tier.is_none_or(|t| t.contains(r.elo))).collect())
             .unwrap_or_default();
         let rules = key.rules;
-        let row = |cat: Cat, h2h: bool| Row {
-            cmp: Comparison {
-                mine: stats::summarise(mine.iter().copied(), &cat, rules),
-                others: stats::summarise(others.iter().copied(), &cat, rules),
-            },
-            h2h: match (&cat, h2h) {
-                (Cat::Split(k), true) => Some(stats::head_to_head(&mine_m, *k)),
-                _ => None,
-            },
-            cat,
+        let row = |cat: Cat, h2h: bool| {
+            let mine_s = stats::summarise(mine.iter().copied(), &cat, rules);
+            let rank_s = stats::summarise(others.iter().copied(), &cat, rules);
+            let vs_rank = Comparison { mine: mine_s.clone(), others: rank_s.clone() };
+            let (cmp, radar) = match &theirs {
+                Some(t) => {
+                    let their_s = stats::summarise(t.iter().copied(), &cat, rules);
+                    let them_vs_rank = Comparison { mine: their_s.clone(), others: rank_s };
+                    (Comparison { mine: mine_s, others: their_s }, (vs_rank.percentile(), them_vs_rank.percentile()))
+                }
+                None => {
+                    let p = vs_rank.percentile();
+                    (vs_rank, (p, None))
+                }
+            };
+            Row {
+                cmp,
+                radar,
+                h2h: match (&cat, h2h) {
+                    (Cat::Split(k), true) => Some(stats::head_to_head(&mine_m, *k)),
+                    _ => None,
+                },
+                cat,
+            }
         };
-        let h2h = self.mode == Mode::Public;
+        let h2h = self.mode == Mode::Public && theirs.is_none();
         let mut splits: Vec<Row> = SplitKind::ALL.iter().map(|k| row(Cat::Split(*k), h2h)).collect();
         splits.insert(5, row(Cat::FortBlind, false));
         let ows = OW_TYPES.iter().map(|t| row(Cat::Ow(t.to_string()), false)).collect();
         let bastions = BASTION_TYPES.iter().map(|t| row(Cat::Bastion(t.to_string()), false)).collect();
+        let their_n = theirs_m.as_ref().map(|t| t.len()).unwrap_or(0);
+        let their_misc = theirs_m.as_ref().map(|t| stats::misc(t, &their_uuid));
+        drop(theirs);
+        drop(theirs_m);
+        drop(target_guard);
         self.analysis = Some(Analysis {
             n: mine_m.len(),
             misc: stats::misc(&mine_m, &uuid),
             others_runs: others.len(),
+            their_n,
+            their_misc,
             key,
             splits,
             ows,
@@ -417,12 +589,20 @@ impl eframe::App for App {
         if let Some(name) = self.open_player.take() {
             self.load_player(&ctx, name);
         }
+        if let Some(name) = self.open_compare.take() {
+            self.load_compare(&ctx, Some(name));
+        }
+        self.compare_info = self.compare.as_ref().and_then(|c| {
+            let d = c.data.lock().unwrap();
+            d.profile.as_ref().map(|p| (p.nickname.clone(), p.uuid.clone()))
+        });
         #[cfg(debug_assertions)]
         self.selftest_step(&ctx);
-        // Keep the comparison crawler on the season we compare against.
+        // Keep the comparison crawler on the season we compare against, with a target per rank.
         if let Some(s) = self.compare_season() {
-            *self.baseline.want.lock().unwrap() = Some((s, self.settings.baseline_target));
+            *self.baseline.want.lock().unwrap() = Some((s, self.sample_targets()));
         }
+        self.remember_my_tier();
 
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
@@ -508,12 +688,15 @@ impl App {
 
     /// Asks before downloading a lot of matches for a player.
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(p) = self.player.clone() else { return };
-        let (confirm, name) = {
+        // the viewed player first, then whoever is being compared with
+        let asking = [self.player.clone(), self.compare.clone()].into_iter().flatten().find_map(|p| {
             let d = p.data.lock().unwrap();
-            (d.confirm.clone(), d.profile.as_ref().map(|p| p.nickname.clone()).unwrap_or_else(|| d.name.clone()))
-        };
-        let Some(c) = confirm else { return };
+            let c = d.confirm.clone()?;
+            let name = d.profile.as_ref().map(|p| p.nickname.clone()).unwrap_or_else(|| d.name.clone());
+            drop(d);
+            Some((p, c, name))
+        });
+        let Some((p, c, name)) = asking else { return };
         let budget = self.api.budget();
         let left = budget.map(|b| b.remaining as usize).unwrap_or(500);
         let resets = budget.map(|b| b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs());
@@ -589,9 +772,46 @@ impl App {
     #[cfg(debug_assertions)]
     fn selftest_step(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.shots.take() else { return };
+        // RS_NO_DOWNLOAD: answer "Cancel" to download prompts (use only saved data)
+        if std::env::var_os("RS_NO_DOWNLOAD").is_some() {
+            for h in [&self.player, &self.compare].into_iter().flatten() {
+                if h.data.lock().unwrap().confirm.is_some() {
+                    *h.ctl.decision.lock().unwrap() = Some(Decision::Cancel);
+                }
+            }
+        }
         let fetched = |f: Option<bool>| f.unwrap_or(false);
         let want_base: usize = std::env::var("RS_WAIT_BASELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let base_ok = self.compare_season().is_some_and(|s| self.baseline.get(s).matches >= want_base);
+        // "type=TEXT" steps type into the search box and wait for any name check
+        if let Some((page, _)) = s.steps.get(s.i)
+            && let Some(text) = page.strip_prefix("type=")
+        {
+            if self.search.text != text {
+                self.search.text = text.to_string();
+                self.search.edited = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                self.search.open = true;
+            }
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("search-box")));
+            let pending = self.lookups.values().any(|l| matches!(l, Lookup::Pending(_)));
+            let page_name = page.clone();
+            match s.step(ctx, !pending && self.heads.loading() == 0 && self.search.edited.is_some_and(|t| t.elapsed().as_millis() > 1500)) {
+                Some(_) => self.shots = Some(s),
+                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+            let _ = page_name;
+            return;
+        }
+        // "compare=NAME" steps compare with that player (needs them saved for the period)
+        if let Some((page, _)) = s.steps.get(s.i)
+            && let Some(name) = page.strip_prefix("compare=")
+            && self.compare_to.as_deref() != Some(name)
+        {
+            self.open_compare = Some(name.to_string());
+            self.shots = Some(s);
+            ctx.request_repaint();
+            return;
+        }
         // "player=NAME" steps open that player and are ready once it's loaded or asking to download
         if let Some((page, _)) = s.steps.get(s.i)
             && let Some(name) = page.strip_prefix("player=")
@@ -602,19 +822,46 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let ready = base_ok
-            && self.player.as_ref().is_none_or(|p| {
+        let settled = |h: &Option<PlayerHandle>| {
+            h.as_ref().is_none_or(|p| {
                 let d = p.data.lock().unwrap();
-                d.done || d.confirm.is_some()
+                d.done || d.confirm.is_some() || d.waiting_until.is_some()
             })
+        };
+        let ready = base_ok
+            && settled(&self.player)
+            && settled(&self.compare)
+            && self.heads.loading() == 0
             && match self.page {
                 Page::Leaderboard => fetched(self.lb.as_ref().map(|l| l.2.lock().unwrap().is_some())),
                 Page::Race => fetched(self.race.as_ref().map(|l| l.1.lock().unwrap().is_some())),
                 Page::Live => fetched(self.live.as_ref().map(|l| l.lock().unwrap().is_some())),
                 _ => true,
             };
+        if let Some(log) = std::env::var_os("RS_SHOT_LOG") {
+            let line = format!(
+                "step {} base_ok {} player {} compare {} heads {} page {:?} compare-state {:?}
+",
+                s.i,
+                base_ok,
+                settled(&self.player),
+                settled(&self.compare),
+                self.heads.loading(),
+                self.page,
+                self.compare.as_ref().map(|c| {
+                    let d = c.data.lock().unwrap();
+                    (d.progress.clone(), d.notice.clone(), d.error.clone(), d.matches.len(), d.done)
+                })
+            );
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
         match s.step(ctx, ready) {
             Some((page, mode)) => {
+                let page = page.split_once('#').map(|(p, _)| p.to_string()).unwrap_or(page);
+                let page = if page.starts_with("compare=") { "overview".to_string() } else { page };
                 self.page = match page.as_str() {
                     "splits" => Page::Splits,
                     "types" => Page::Types,
@@ -640,7 +887,8 @@ impl App {
                 {
                     let d = p.data.lock().unwrap();
                     let want = if self.mode == Mode::Private { model::PRIVATE } else { model::RANKED };
-                    self.selected_match = d.matches.iter().find(|m| m.m.match_type == want && m.opp.is_some() || m.m.match_type == want && m.m.completion_for(&d.profile.as_ref().unwrap().uuid).is_some()).map(|m| m.m.id);
+                    let of_type = || d.matches.iter().filter(|m| m.m.match_type == want);
+                    self.selected_match = of_type().find(|m| m.opps.len() >= 2).or_else(|| of_type().find(|m| !m.opps.is_empty())).map(|m| m.m.id);
                 }
                 if page != "match" {
                     self.selected_match = None;
@@ -658,34 +906,39 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Ranked Stats").font(theme::bold(18.0)));
             ui.add_space(16.0);
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search a player…")
-                    .desired_width(220.0),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Search").clicked() || enter {
-                self.open_player = Some(self.search.clone());
-            }
-            if let Some(p) = &self.player {
+            self.search_box(ui);
+            let shown = self.player.as_ref().and_then(|p| {
                 let d = p.data.lock().unwrap();
-                if let Some(pr) = &d.profile {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(&pr.nickname).font(theme::bold(16.0)));
-                    if let Some(e) = pr.elo {
-                        let t = Tier::of(e);
-                        ui.label(RichText::new(format!("{} {e}", t.name())).color(theme::tier_colour(t)));
-                    }
-                    if !self.settings.default_player.eq_ignore_ascii_case(&pr.nickname) {
-                        let name = pr.nickname.clone();
-                        drop(d);
-                        if ui.small_button("Make default").on_hover_text("Open this player when the app starts").clicked() {
-                            self.settings.default_player = name;
-                            self.settings.save();
+                d.profile.as_ref().map(|pr| (pr.nickname.clone(), pr.uuid.clone(), pr.elo))
+            });
+            if let Some((name, uuid, elo)) = shown {
+                ui.add_space(12.0);
+                self.heads.show(ui, &uuid, 24.0);
+                ui.label(RichText::new(&name).font(theme::bold(16.0)));
+                if let Some(e) = elo {
+                    let t = Tier::of(e);
+                    ui.label(RichText::new(format!("{} {e}", t.name())).color(theme::tier_colour(t)));
+                }
+                if !self.settings.default_player.eq_ignore_ascii_case(&name)
+                    && ui.small_button("Make default").on_hover_text("Open this player when the app starts").clicked()
+                {
+                    self.settings.default_player = name.clone();
+                    self.settings.save();
+                }
+                let fav = self.settings.favourites.iter().position(|f| f.uuid == uuid);
+                let (icon, tip) = if fav.is_some() { ("★ Favourite", "Remove from favourites") } else { ("☆ Favourite", "Add to favourites") };
+                let col = if fav.is_some() { theme::WARN } else { theme::TEXT };
+                if ui.add(egui::Button::new(RichText::new(icon).color(col)).small()).on_hover_text(tip).clicked() {
+                    match fav {
+                        Some(i) => {
+                            self.settings.favourites.remove(i);
                         }
+                        None => self.settings.favourites.push(Favourite { name: name.clone(), uuid: uuid.clone() }),
                     }
+                    self.settings.save();
                 }
             }
+            self.favourites_menu(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
                     self.draft = Some(self.settings.clone());
@@ -699,6 +952,232 @@ impl App {
                 self.period_picker(ui);
             });
         });
+    }
+
+    /// Favourite players, one click to open.
+    fn favourites_menu(&mut self, ui: &mut Ui) {
+        let label = format!("Favourites ({})", self.settings.favourites.len());
+        ui.menu_button(label, |ui| {
+            if self.settings.favourites.is_empty() {
+                ui.label(RichText::new("Open a player and press ☆ Favourite to add them here.").color(theme::DIM));
+                return;
+            }
+            let mut remove = None;
+            let favs = self.settings.favourites.clone();
+            for (i, f) in favs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    self.heads.show(ui, &f.uuid, 22.0);
+                    let elo = self.names.get(&f.name).and_then(|k| k.elo);
+                    let text = match elo {
+                        Some(e) => RichText::new(format!("{}  {}", f.name, e)),
+                        None => RichText::new(&f.name),
+                    };
+                    if ui.add(egui::Button::new(text).frame(false).min_size(vec2(170.0, 22.0))).clicked() {
+                        self.open_player = Some(f.name.clone());
+                        ui.close();
+                    }
+                    if ui.small_button("✕").on_hover_text("Remove from favourites").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.settings.favourites.remove(i);
+                self.settings.save();
+            }
+        });
+    }
+
+    /// Suggestions for a search box: favourites first, then known names.
+    fn suggestions(&self, text: &str) -> Vec<Known> {
+        let q = text.trim().to_lowercase();
+        if q.is_empty() {
+            return vec![];
+        }
+        let mut out: Vec<Known> = self
+            .settings
+            .favourites
+            .iter()
+            .filter(|f| f.name.to_lowercase().contains(&q))
+            .map(|f| self.names.get(&f.name).unwrap_or(Known { name: f.name.clone(), uuid: f.uuid.clone(), elo: None, seen: 0 }))
+            .collect();
+        for k in self.names.search(&q, 8) {
+            if !out.iter().any(|o| o.uuid == k.uuid) {
+                out.push(k);
+            }
+        }
+        // the exact name first, whoever it is
+        if let Some(i) = out.iter().position(|k| k.name.to_lowercase() == q) {
+            let k = out.remove(i);
+            out.insert(0, k);
+        }
+        out.truncate(8);
+        out
+    }
+
+    /// Search box with autofill from known names; an unknown name is looked up (one request)
+    /// once you stop typing, so you see whether it exists before opening it.
+    fn search_box(&mut self, ui: &mut Ui) {
+        let mut sb = std::mem::take(&mut self.search);
+        let picked = self.search_widget(ui, &mut sb, "search-box", "Search a player…", true);
+        self.search = sb;
+        if let Some(name) = picked {
+            self.search.text = name.clone();
+            self.open_player = Some(name);
+        }
+    }
+
+    /// A search box with autofill. Returns the name picked (Enter, click or the button).
+    fn search_widget(&mut self, ui: &mut Ui, sb: &mut SearchBox, id: &str, hint: &str, with_button: bool) -> Option<String> {
+        let ctx = ui.ctx().clone();
+        let suggest_id = format!("{id}-suggestions");
+        let id = egui::Id::unique(id);
+        let list = self.suggestions(&sb.text);
+        let open_list = sb.open && !sb.text.trim().is_empty();
+        // arrow keys move through the list while typing
+        let focused_before = ctx.memory(|m| m.has_focus(id));
+        if focused_before && open_list && !list.is_empty() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                sb.sel = (sb.sel + 1).min(list.len() - 1);
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                sb.sel = sb.sel.saturating_sub(1);
+            }
+        }
+        let r = ui.add(egui::TextEdit::singleline(&mut sb.text).id(id).hint_text(hint).desired_width(220.0));
+        if r.changed() {
+            sb.edited = Some(std::time::Instant::now());
+            sb.sel = 0;
+            sb.open = true;
+        }
+        if r.gained_focus() {
+            sb.open = true;
+        }
+        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            sb.open = false;
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut pick: Option<String> = None;
+        if enter {
+            pick = Some(match list.get(sb.sel) {
+                Some(k) if open_list => k.name.clone(),
+                _ => sb.text.trim().to_string(),
+            });
+        }
+        if with_button && ui.button("Search").clicked() {
+            pick = Some(sb.text.trim().to_string());
+        }
+
+        // exact lookup of an unknown name, half a second after the last key
+        let typed = sb.text.trim().to_lowercase();
+        let valid = typed.len() >= 2 && typed.len() <= 16 && typed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid
+            && self.names.get(&typed).is_none()
+            && !self.lookups.contains_key(&typed)
+            && sb.edited.is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(500))
+            && self.api.budget().is_none_or(|b| b.remaining > 5)
+        {
+            let api = self.api.clone();
+            let names = self.names.clone();
+            let q = typed.clone();
+            let f = loader::fetch(
+                move || {
+                    let r = api.profile(&q);
+                    if let Ok(p) = &r {
+                        names.add(&p.nickname, &p.uuid, p.elo, fmt::now());
+                    }
+                    r
+                },
+                waker(&ctx),
+            );
+            self.lookups.insert(typed.clone(), Lookup::Pending(f));
+        } else if valid && sb.edited.is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(500)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        for l in self.lookups.values_mut() {
+            if let Lookup::Pending(f) = l {
+                let done = f.lock().unwrap().as_ref().map(|r| match r {
+                    Ok(_) => Lookup::Found,
+                    Err(e) if e.starts_with("No player") => Lookup::NotFound,
+                    Err(_) => Lookup::Failed,
+                });
+                if let Some(d) = done {
+                    *l = d;
+                }
+            }
+        }
+        // a failed lookup (network, limit) can be tried again later
+        self.lookups.retain(|_, l| !matches!(l, Lookup::Failed));
+
+        let show = open_list && (r.has_focus() || sb.hovered) && pick.is_none();
+        sb.hovered = false;
+        if show {
+            let width = r.rect.width().max(300.0);
+            let area = egui::Area::new(egui::Id::unique(&suggest_id))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.rect.left_bottom() + vec2(0.0, 4.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).fill(theme::PANEL).show(ui, |ui| {
+                        ui.set_width(width);
+                        for (i, k) in list.iter().enumerate() {
+                            let sel = i == sb.sel;
+                            let fav = self.settings.favourites.iter().any(|f| f.uuid == k.uuid);
+                            let row = ui.horizontal(|ui| {
+                                self.heads.show(ui, &k.uuid, 22.0);
+                                let mut name = RichText::new(&k.name).size(15.0);
+                                if k.name.to_lowercase() == typed {
+                                    name = name.font(theme::bold(15.0));
+                                }
+                                ui.label(name);
+                                if fav {
+                                    ui.label(RichText::new("★").color(theme::WARN));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match k.elo {
+                                    Some(e) => {
+                                        let t = Tier::of(e);
+                                        ui.label(RichText::new(format!("{} {e}", t.name())).color(theme::tier_colour(t)));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("unranked").color(theme::DIM));
+                                    }
+                                });
+                            });
+                            let rect = row.response.rect.expand2(vec2(4.0, 2.0));
+                            let resp = ui.interact(rect, egui::Id::unique((suggest_id.as_str(), i)), Sense::click());
+                            if sel || resp.hovered() {
+                                ui.painter().rect_filled(rect, 4.0, theme::ACCENT.gamma_multiply(0.18));
+                            }
+                            if resp.clicked() {
+                                pick = Some(k.name.clone());
+                            }
+                        }
+                        let exact_known = list.iter().any(|k| k.name.to_lowercase() == typed);
+                        if !exact_known && valid {
+                            match self.lookups.get(&typed) {
+                                Some(Lookup::Pending(_)) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(RichText::new(format!("Checking \"{}\"…", sb.text.trim())).color(theme::DIM));
+                                    });
+                                }
+                                Some(Lookup::NotFound) => {
+                                    ui.label(RichText::new(format!("No player called \"{}\"", sb.text.trim())).color(theme::BAD));
+                                }
+                                _ if list.is_empty() => {
+                                    ui.label(RichText::new("Keep typing…").color(theme::DIM));
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                });
+            sb.hovered = area.response.hovered() || area.response.contains_pointer();
+        }
+        let pick = pick.filter(|n| !n.is_empty());
+        if pick.is_some() {
+            sb.open = false;
+        }
+        pick
     }
 
     /// Period for every player page, next to Refresh and Settings (right-to-left layout).
@@ -739,8 +1218,16 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if let Some(p) = &self.player {
+            let handles: Vec<(PlayerHandle, bool)> =
+                [self.player.clone().map(|p| (p, false)), self.compare.clone().map(|p| (p, true))].into_iter().flatten().collect();
+            for (p, is_compare) in &handles {
                 let d = p.data.lock().unwrap();
+                if *is_compare && d.done && d.notice.is_none() && d.error.is_none() {
+                    continue;
+                }
+                if *is_compare {
+                    ui.label(RichText::new(format!("Comparing with {}:", d.name)).color(theme::DIM));
+                }
                 let busy = !d.done && d.confirm.is_none();
                 if let Some(until) = d.waiting_until {
                     let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
@@ -846,6 +1333,10 @@ impl App {
             }
             ui.label(RichText::new(parts.join(" · ")).color(theme::DIM));
         });
+        if matches!(self.page, Page::Overview | Page::Splits | Page::Types | Page::Graphs) {
+            ui.add_space(6.0);
+            self.compare_bar(ui, &d);
+        }
         ui.add_space(8.0);
 
         self.ensure_analysis(&d);
@@ -859,10 +1350,255 @@ impl App {
         }
     }
 
+    /// "Gold players" / "All players", or the compared-with player's name.
+    fn target_name(&self) -> String {
+        if let Some(n) = &self.compare_to {
+            return self.compare_info.as_ref().map(|i| i.0.clone()).unwrap_or_else(|| n.clone());
+        }
+        self.rank_name()
+    }
+
+    fn rank_name(&self) -> String {
+        // try_lock: the page may already hold the player's data (it's only a fallback until
+        // the analysis exists)
+        let tier = self.analysis.as_ref().and_then(|a| a.key.tier).or_else(|| {
+            let p = self.player.as_ref()?;
+            let d = p.data.try_lock().ok()?;
+            self.tier_for(&d)
+        });
+        tier.map(|t| format!("{} players", t.name())).unwrap_or_else(|| "All players".into())
+    }
+
+    fn comparing_player(&self) -> bool {
+        self.compare_to.is_some() && self.compare_data().is_some()
+    }
+
     fn compare_label(&self) -> String {
         let Some(a) = &self.analysis else { return String::new() };
-        let tier = a.key.tier.map(|t| format!("{} ", t.name())).unwrap_or_else(|| "all ".into());
-        format!("Compared with {}players from a sample of S{} ranked matches ({} runs)", tier, a.key.baseline.0, a.others_runs)
+        if self.comparing_player() {
+            let what = if self.mode == Mode::Public { "public matches" } else { "private rooms" };
+            return format!("Compared with {}'s {} {} ({}), same rules as yours", self.target_name(), a.their_n, what, self.settings.period.label().to_lowercase());
+        }
+        format!("Compared with {} from a sample of S{} ranked matches ({} runs)", self.rank_name(), a.key.baseline.0, a.others_runs)
+    }
+
+    /// "Compare with: [players at my rank / a player ▾] [+]".
+    fn compare_bar(&mut self, ui: &mut Ui, d: &PlayerData) {
+        let since = self.since();
+        let season_only = self.season_only();
+        let period = self.settings.period;
+        let stale = self.saved.as_ref().is_none_or(|(p, t, _)| *p != period || t.elapsed() > std::time::Duration::from_secs(10));
+        if stale {
+            let list = loader::saved_players(&crate::config::cache_dir().join("players"), since, season_only, self.settings.include_casual);
+            self.saved = Some((period, std::time::Instant::now(), list));
+        }
+        let me = d.profile.as_ref().map(|p| p.uuid.clone()).unwrap_or_default();
+        let saved: Vec<loader::Saved> = self.saved.as_ref().map(|s| s.2.iter().filter(|p| p.uuid != me).cloned().collect()).unwrap_or_default();
+        let rank_label = format!("Players at my rank ({})", self.rank_name());
+        let ctx = ui.ctx().clone();
+        let mut choose: Option<Option<String>> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Compare with").font(theme::bold(15.0)));
+            let current = match &self.compare_to {
+                Some(n) => n.clone(),
+                None => rank_label.clone(),
+            };
+            let compare_uuid = self.compare_info.as_ref().map(|i| i.1.clone());
+            if let Some(u) = &compare_uuid {
+                self.heads.show(ui, u, 22.0);
+            }
+            egui::ComboBox::from_id_salt("compare-with")
+                .selected_text(RichText::new(current).font(theme::bold(14.0)))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.compare_to.is_none(), &rank_label).on_hover_text("The comparison sample: ranked runs by players in your rank tier").clicked() {
+                        choose = Some(None);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(format!("Saved for {}", period.label().to_lowercase())).size(12.0).color(theme::DIM));
+                    if saved.is_empty() {
+                        ui.label(RichText::new("Nobody yet: use + to add someone").color(theme::DIM));
+                    }
+                    for p in &saved {
+                        let sel = self.compare_to.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(&p.name));
+                        let row = ui.horizontal(|ui| {
+                            self.heads.show(ui, &p.uuid, 20.0);
+                            let elo = p.elo.map(|e| format!("{} {e}", Tier::of(e).name())).unwrap_or_else(|| "unranked".into());
+                            ui.add(egui::Button::selectable(sel, format!("{}   {} · {} matches", p.name, elo, p.matches)))
+                        });
+                        if row.inner.clicked() {
+                            choose = Some(Some(p.name.clone()));
+                        }
+                    }
+                });
+            if ui.button("+").on_hover_text("Compare with someone else (search)").clicked() {
+                self.compare_adding = !self.compare_adding;
+                self.compare_box = SearchBox::default();
+                if self.compare_adding {
+                    ctx.memory_mut(|m| m.request_focus(egui::Id::unique("compare-box")));
+                }
+            }
+            if self.compare_adding {
+                let mut sb = std::mem::take(&mut self.compare_box);
+                let picked = self.search_widget(ui, &mut sb, "compare-box", "Who to compare with…", false);
+                self.compare_box = sb;
+                if let Some(name) = picked {
+                    choose = Some(Some(name));
+                    self.compare_adding = false;
+                }
+            }
+            if self.compare_to.is_some() {
+                if ui.small_button("Back to my rank").clicked() {
+                    choose = Some(None);
+                }
+                if let Some(c) = self.compare_data() {
+                    let c = c.lock().unwrap();
+                    let empty = self.mode_matches(&c).is_empty();
+                    if empty && c.done {
+                        let what = if self.mode == Mode::Public { "public matches" } else { "private rooms" };
+                        ui.label(RichText::new(format!("{} has no {what} in this period", c.name)).color(theme::WARN));
+                    }
+                } else if self.compare.is_some() {
+                    ui.spinner();
+                }
+            }
+        });
+        if let Some(c) = choose {
+            self.compare_adding = false;
+            self.load_compare(&ctx, c);
+        }
+    }
+
+    // ---------- Overview ----------
+
+    fn season_stats(&self, pr: &model::Profile) -> Vec<Stat> {
+        let s = &pr.statistics.season;
+        let wins = s.wins.ranked.unwrap_or(0);
+        let losses = s.loses.ranked.unwrap_or(0);
+        let played = s.played.ranked.unwrap_or(0);
+        let draws = played.saturating_sub(wins + losses);
+        let comps = s.completions.ranked.unwrap_or(0);
+        let ffl = s.forfeits.ranked.unwrap_or(0) as f64 / losses.max(1) as f64;
+        let avg_finish = (comps > 0).then(|| s.completion_time.ranked.unwrap_or(0) / comps as u64);
+        let wr = (wins + losses > 0).then(|| wins as f64 / (wins + losses) as f64);
+        let cr = (played > 0).then(|| comps as f64 / played as f64);
+        vec![
+            st("Elo", opt(pr.elo, |e| e.to_string()), pr.elo.map(|e| e as f64), 1, ""),
+            st("Rank", opt(pr.rank, |r| format!("#{r}")), pr.rank.map(|r| r as f64), -1, ""),
+            st("Peak Elo", opt(pr.season_result.highest, |e| e.to_string()), pr.season_result.highest.map(|e| e as f64), 1, ""),
+            st("Top", opt(pr.season_result.last.percentile, |p| format!("{p:.1}%")), pr.season_result.last.percentile, -1, "Share of ranked players at or above this Elo, as reported by MCSR Ranked"),
+            st("W / L / D", format!("{wins} / {losses} / {draws}"), None, 0, ""),
+            st("Win rate", opt(wr, fmt::pct1), wr, 1, "Wins out of wins + losses"),
+            st("Forfeit / loss", if losses > 0 { fmt::pct1(ffl) } else { "–".into() }, (losses > 0).then_some(ffl), -1, "Forfeits per loss"),
+            st("Season best", opt(s.best_time.ranked, fmt::time), s.best_time.ranked.map(|t| t as f64), -1, ""),
+            st("Avg finish", opt(avg_finish, fmt::time), avg_finish.map(|t| t as f64), -1, ""),
+            st("Completion rate", opt(cr, fmt::pct1), cr, 1, "Matches finished"),
+            st("Win streak", format!("{} (best {})", s.current_ws.ranked.unwrap_or(0), s.highest_ws.ranked.unwrap_or(0)), s.highest_ws.ranked.map(|w| w as f64), 1, ""),
+            st("Phase points", opt(pr.season_result.last.phase_points, |p| p.to_string()), pr.season_result.last.phase_points.map(|p| p as f64), 1, ""),
+        ]
+    }
+
+    fn lifetime_stats(&self, pr: &model::Profile) -> Vec<Stat> {
+        let t = &pr.statistics.total;
+        let playtime_h = t.playtime.ranked.unwrap_or(0) as f64 / 3_600_000.0;
+        let per_day = pr.timestamp.first_online.map(|f| {
+            let days = ((fmt::now() - f) as f64 / 86400.0).max(1.0);
+            t.playtime.ranked.unwrap_or(0) as f64 / 60_000.0 / days
+        });
+        let n = |v: Option<u32>| v.map(|x| x as f64);
+        vec![
+            st("Personal best", opt(t.best_time.ranked, fmt::time), t.best_time.ranked.map(|x| x as f64), -1, ""),
+            st("Games", t.played.ranked.unwrap_or(0).to_string(), n(t.played.ranked), 1, ""),
+            st("Wins", t.wins.ranked.unwrap_or(0).to_string(), n(t.wins.ranked), 1, ""),
+            st("Completions", t.completions.ranked.unwrap_or(0).to_string(), n(t.completions.ranked), 1, ""),
+            st("Best win streak", t.highest_ws.ranked.unwrap_or(0).to_string(), n(t.highest_ws.ranked), 1, ""),
+            st("Playtime", format!("{playtime_h:.1} h"), Some(playtime_h), 0, ""),
+            st("Playtime / day", opt(per_day, |m| format!("{m:.1} min")), per_day, 0, "Since first playing ranked"),
+        ]
+    }
+
+    fn private_stats(&self, ms: &[&MyMatch], uuid: &str) -> Vec<Stat> {
+        let n = ms.len();
+        let finishes: Vec<u64> = ms.iter().filter_map(|m| m.m.completion_for(uuid)).collect();
+        let clean: Vec<u64> = ms
+            .iter()
+            .filter(|m| m.deaths() == 0 && !m.mine.iter().any(|s| s.attempt > 0))
+            .filter_map(|m| m.m.completion_for(uuid))
+            .collect();
+        let deaths: u32 = ms.iter().map(|m| m.deaths()).sum();
+        let death_resets: u32 = ms.iter().map(|m| m.death_resets()).sum();
+        let with_death = ms.iter().filter(|m| m.deaths() > 0).count();
+        let resets = ms.iter().filter(|m| m.mine.iter().any(|s| s.attempt > 0)).count();
+        let playtime: u64 = ms.iter().map(|m| crate::splits::player_end_ms(&m.m, uuid)).sum();
+        let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
+        let per = |x: usize| (n > 0).then(|| x as f64 / n as f64);
+        vec![
+            st("Matches", n.to_string(), Some(n as f64), 0, ""),
+            st("Finished", format!("{} ({})", finishes.len(), opt(per(finishes.len()), fmt::pct)), per(finishes.len()), 1, ""),
+            st("Best time", opt(finishes.iter().min().copied(), fmt::time), finishes.iter().min().map(|t| *t as f64), -1, ""),
+            st("Avg finish", opt(avg(&finishes), fmt::time), avg(&finishes).map(|t| t as f64), -1, "Every finished run"),
+            st("Avg finish, no deaths", opt(avg(&clean), fmt::time), avg(&clean).map(|t| t as f64), -1, "Finished runs with no real death or seed reset (death resets are fine)"),
+            st("Deaths / match", opt(per(deaths as usize), |x| format!("{x:.2}")), per(deaths as usize), -1, ""),
+            st("Matches with a death", format!("{with_death} ({})", opt(per(with_death), fmt::pct)), per(with_death), -1, ""),
+            st("Matches with a reset", format!("{resets} ({})", opt(per(resets), fmt::pct)), per(resets), -1, "Seed resets"),
+            st("Death resets / match", opt(per(death_resets as usize), |x| format!("{x:.2}")), per(death_resets as usize), 0, "Dying on purpose after setting your spawn; not counted as deaths"),
+            st("Playtime", format!("{:.1} h", playtime as f64 / 3_600_000.0), None, 0, "Time spent in these matches"),
+            st("Last played", opt(ms.first().map(|m| m.m.date), fmt::ago), None, 0, ""),
+        ]
+    }
+
+    fn misc_stats(&self, misc: &stats::Misc, ms: &[&MyMatch]) -> Vec<Stat> {
+        let mut items = vec![st("Choke rate", fmt::pct1(misc.choke_rate), Some(misc.choke_rate), -1, "Matches with a real death or a seed reset (death resets don't count)")];
+        if self.mode == Mode::Public {
+            items.push(st("Resilience", fmt::pct1(misc.resilience), Some(misc.resilience), 1, "Of matches with a death or reset, how many were still won"));
+            items.push(st("Momentum", format!("{:+.3}", misc.momentum), None, 0, "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: bouncing back."));
+            let opp: Vec<i32> = ms.iter().flat_map(|m| m.opps.iter().filter_map(|(u, _)| m.m.change_for(u).and_then(|c| c.elo))).collect();
+            if !opp.is_empty() {
+                let a = opp.iter().sum::<i32>() / opp.len() as i32;
+                items.push(st("Avg opponent Elo", a.to_string(), Some(a as f64), 0, ""));
+            }
+        }
+        items
+    }
+
+    /// One stat section: a grid on its own, or You | Them rows when comparing with a player.
+    fn stat_section(&self, ui: &mut Ui, id: &str, mine: Vec<Stat>, theirs: Option<Vec<Stat>>) {
+        let Some(theirs) = theirs else {
+            stat_grid(ui, id, mine.into_iter().map(|s| (s.label, s.text, s.hint)).collect());
+            return;
+        };
+        let them = self.target_name();
+        let cols_n = if mine.len() > 4 { 2 } else { 1 };
+        let half = mine.len().div_ceil(cols_n);
+        ui.columns(cols_n, |cols| {
+            for (c, range) in [(0, 0..half), (1, half..mine.len())].into_iter().take(cols_n) {
+                egui::Grid::new((id, c)).striped(true).spacing([18.0, 6.0]).min_col_width(80.0).show(&mut cols[c], |ui| {
+                    ui.label("");
+                    ui.label(RichText::new("You").color(theme::DIM));
+                    ui.label(RichText::new(&them).color(theme::DIM));
+                    ui.end_row();
+                    for i in range.clone() {
+                        let (a, b) = (&mine[i], &theirs[i]);
+                        ui.label(RichText::new(a.label).color(theme::DIM)).on_hover_text(a.hint);
+                        let (wa, wb) = match (a.num, b.num, a.better) {
+                            (Some(x), Some(y), k) if k != 0 && x != y => {
+                                let a_wins = if k > 0 { x > y } else { x < y };
+                                (a_wins, !a_wins)
+                            }
+                            _ => (false, false),
+                        };
+                        let cell = |t: &str, w: bool| {
+                            let r = RichText::new(t).font(theme::bold(16.0));
+                            if w { r.color(theme::GOOD) } else { r }
+                        };
+                        ui.label(cell(&a.text, wa));
+                        ui.label(cell(&b.text, wb));
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+        ui.label(RichText::new("Green = better of the two").size(12.0).color(theme::DIM));
     }
 
     // ---------- Overview ----------
@@ -871,115 +1607,42 @@ impl App {
         let pr = d.profile.as_ref().unwrap();
         let ms = self.mode_matches(d);
         let uuid = pr.uuid.as_str();
+        let target = if self.comparing_player() { self.compare_data() } else { None };
+        let tg = target.as_ref().map(|t| t.lock().unwrap());
+        let their_pr = tg.as_ref().and_then(|t| t.profile.clone());
+        let their_ms: Option<Vec<&MyMatch>> = tg.as_ref().map(|t| self.mode_matches(t));
         match self.mode {
             Mode::Public => {
-                let s = &pr.statistics.season;
-                let t = &pr.statistics.total;
-                let wins = s.wins.ranked.unwrap_or(0);
-                let losses = s.loses.ranked.unwrap_or(0);
-                let played = s.played.ranked.unwrap_or(0);
-                let draws = played.saturating_sub(wins + losses);
-                let comps = s.completions.ranked.unwrap_or(0);
-                let ffl = s.forfeits.ranked.unwrap_or(0) as f64 / losses.max(1) as f64;
-                let avg_finish = (comps > 0).then(|| s.completion_time.ranked.unwrap_or(0) / comps as u64);
                 let season_no = self.current_season().map(|s| s.0);
                 heading(ui, &format!("Season {}", opt(season_no, |n| n.to_string())));
-                card(ui, |ui| {
-                    stat_grid(
-                        ui,
-                        "season",
-                        vec![
-                            ("Elo", opt(pr.elo, |e| e.to_string()), ""),
-                            ("Rank", opt(pr.rank, |r| format!("#{r}")), ""),
-                            ("Peak Elo", opt(pr.season_result.highest, |e| e.to_string()), ""),
-                            ("Top", opt(pr.season_result.last.percentile, |p| format!("{p:.1}%")), "Share of ranked players at or above your Elo, as reported by MCSR Ranked"),
-                            ("W / L / D", format!("{wins} / {losses} / {draws}"), ""),
-                            ("Win rate", if wins + losses > 0 { fmt::pct1(wins as f64 / (wins + losses) as f64) } else { "–".into() }, "Wins out of wins + losses"),
-                            ("Forfeit / loss", if losses > 0 { fmt::pct1(ffl) } else { "–".into() }, "Forfeits per loss"),
-                            ("Season best", opt(s.best_time.ranked, fmt::time), ""),
-                            ("Avg finish", opt(avg_finish, fmt::time), ""),
-                            ("Completion rate", if played > 0 { fmt::pct1(comps as f64 / played as f64) } else { "–".into() }, "Matches you finished"),
-                            ("Win streak", format!("{} (best {})", s.current_ws.ranked.unwrap_or(0), s.highest_ws.ranked.unwrap_or(0)), ""),
-                            ("Phase points", opt(pr.season_result.last.phase_points, |p| p.to_string()), ""),
-                        ],
-                    );
-                });
+                let mine = self.season_stats(pr);
+                let theirs = their_pr.as_ref().map(|p| self.season_stats(p));
+                card(ui, |ui| self.stat_section(ui, "season", mine, theirs));
                 ui.add_space(12.0);
                 heading(ui, "Lifetime");
-                let playtime_h = t.playtime.ranked.unwrap_or(0) as f64 / 3_600_000.0;
-                let per_day = pr.timestamp.first_online.map(|f| {
-                    let days = ((fmt::now() - f) as f64 / 86400.0).max(1.0);
-                    t.playtime.ranked.unwrap_or(0) as f64 / 60_000.0 / days
-                });
-                card(ui, |ui| {
-                    stat_grid(
-                        ui,
-                        "life",
-                        vec![
-                            ("Personal best", opt(t.best_time.ranked, fmt::time), ""),
-                            ("Games", t.played.ranked.unwrap_or(0).to_string(), ""),
-                            ("Wins", t.wins.ranked.unwrap_or(0).to_string(), ""),
-                            ("Completions", t.completions.ranked.unwrap_or(0).to_string(), ""),
-                            ("Best win streak", t.highest_ws.ranked.unwrap_or(0).to_string(), ""),
-                            ("Playtime", format!("{playtime_h:.1} h"), ""),
-                            ("Playtime / day", opt(per_day, |m| format!("{m:.1} min")), "Since first playing ranked"),
-                        ],
-                    );
-                });
+                let mine = self.lifetime_stats(pr);
+                let theirs = their_pr.as_ref().map(|p| self.lifetime_stats(p));
+                card(ui, |ui| self.stat_section(ui, "life", mine, theirs));
             }
             Mode::Private => {
-                let n = ms.len();
-                let finishes: Vec<u64> = ms.iter().filter_map(|m| m.m.completion_for(uuid)).collect();
-                let clean: Vec<u64> = ms
-                    .iter()
-                    .filter(|m| m.deaths() == 0 && !m.mine.iter().any(|s| s.attempt > 0))
-                    .filter_map(|m| m.m.completion_for(uuid))
-                    .collect();
-                let deaths: u32 = ms.iter().map(|m| m.deaths()).sum();
-                let death_resets: u32 = ms.iter().map(|m| m.death_resets()).sum();
-                let with_death = ms.iter().filter(|m| m.deaths() > 0).count();
-                let resets = ms.iter().filter(|m| m.mine.iter().any(|s| s.attempt > 0)).count();
-                let playtime: u64 = ms.iter().map(|m| crate::splits::player_end_ms(&m.m, uuid)).sum();
-                let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
                 heading(ui, &format!("Private rooms · {}", self.settings.period.label()));
-                card(ui, |ui| {
-                    stat_grid(
-                        ui,
-                        "priv",
-                        vec![
-                            ("Matches", n.to_string(), ""),
-                            ("Finished", format!("{} ({})", finishes.len(), if n > 0 { fmt::pct(finishes.len() as f64 / n as f64) } else { "–".into() }), ""),
-                            ("Best time", opt(finishes.iter().min().copied(), fmt::time), ""),
-                            ("Avg finish", opt(avg(&finishes), fmt::time), "Every finished run"),
-                            ("Avg finish, no deaths", opt(avg(&clean), fmt::time), "Finished runs with no real death or seed reset (death resets are fine)"),
-                            ("Deaths / match", if n > 0 { format!("{:.2}", deaths as f64 / n as f64) } else { "–".into() }, ""),
-                            ("Matches with a death", if n > 0 { format!("{with_death} ({})", fmt::pct(with_death as f64 / n as f64)) } else { "–".into() }, ""),
-                            ("Matches with a reset", resets.to_string(), "Seed resets"),
-                            ("Death resets / match", if n > 0 { format!("{:.2}", death_resets as f64 / n as f64) } else { "–".into() }, "Dying on purpose after setting your spawn; not counted as deaths"),
-                            ("Playtime", format!("{:.1} h", playtime as f64 / 3_600_000.0), "Time spent in these matches"),
-                            ("Last played", opt(ms.first().map(|m| m.m.date), fmt::ago), ""),
-                        ],
-                    );
-                });
+                let mine = self.private_stats(&ms, uuid);
+                let theirs = match (&their_ms, &their_pr) {
+                    (Some(t), Some(p)) => Some(self.private_stats(t, &p.uuid)),
+                    _ => None,
+                };
+                card(ui, |ui| self.stat_section(ui, "priv", mine, theirs));
             }
         }
         ui.add_space(12.0);
         if let Some(a) = &self.analysis {
             heading(ui, &format!("From {} {} · {}", a.n, if self.mode == Mode::Public { "public matches" } else { "private rooms" }, self.settings.period.label()));
-            card(ui, |ui| {
-                let mut items = vec![
-                    ("Choke rate", fmt::pct1(a.misc.choke_rate), "Matches with a real death or a seed reset (death resets don't count)"),
-                ];
-                if self.mode == Mode::Public {
-                    items.push(("Resilience", fmt::pct1(a.misc.resilience), "Of matches with a death or reset, how many you still won"));
-                    items.push(("Momentum", format!("{:+.3}", a.misc.momentum), "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: you bounce back."));
-                    let opp: Vec<i32> = ms.iter().filter_map(|m| m.opp.as_ref().and_then(|(u, _)| m.m.change_for(u)).and_then(|c| c.elo)).collect();
-                    if !opp.is_empty() {
-                        items.push(("Avg opponent Elo", (opp.iter().sum::<i32>() / opp.len() as i32).to_string(), ""));
-                    }
-                }
-                stat_grid(ui, "misc", items);
-            });
+            let mine = self.misc_stats(&a.misc, &ms);
+            let theirs = match (&a.their_misc, &their_ms) {
+                (Some(m), Some(t)) => Some(self.misc_stats(m, t)),
+                _ => None,
+            };
+            card(ui, |ui| self.stat_section(ui, "misc", mine, theirs));
             ui.add_space(12.0);
             self.insights(ui);
         }
@@ -988,6 +1651,9 @@ impl App {
     /// Strongest and weakest splits, and where you die most.
     fn insights(&self, ui: &mut Ui) {
         let Some(a) = &self.analysis else { return };
+        if self.comparing_player() {
+            return self.insights_vs_player(ui, a);
+        }
         let mut ranked: Vec<(&Row, f64)> = a
             .splits
             .iter()
@@ -1040,6 +1706,65 @@ impl App {
         });
     }
 
+    /// Where you're closest to (or ahead of) the compared-with player, and the biggest gaps.
+    fn insights_vs_player(&self, ui: &mut Ui, a: &Analysis) {
+        let them = self.target_name();
+        let mut diffs: Vec<(&Row, f64)> = a
+            .splits
+            .iter()
+            .filter(|r| !matches!(r.cat, Cat::FortBlind))
+            .filter(|r| r.cmp.mine.times.len() >= 3 && r.cmp.others.times.len() >= 3)
+            .filter_map(|r| Some((r, r.cmp.time_diff()?)))
+            .collect();
+        heading(ui, &format!("You vs {them}"));
+        card(ui, |ui| {
+            ui.label(RichText::new(self.compare_label()).color(theme::DIM));
+            ui.add_space(6.0);
+            if diffs.is_empty() {
+                ui.label("Not enough data: you both need 3+ runs through a split to compare it.");
+                return;
+            }
+            diffs.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let line = |ui: &mut Ui, title: &str, rows: &[(&Row, f64)]| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(title).font(theme::bold(15.0)));
+                    for (r, d) in rows {
+                        let txt = format!("{} ({} {})", r.cat.label(), fmt::pct(d.abs()), if *d < 0.0 { "faster" } else { "slower" });
+                        ui.label(RichText::new(txt).color(diff_colour(*d, true)));
+                    }
+                });
+            };
+            let n = diffs.len();
+            line(ui, "Closest / ahead:", &diffs[..2.min(n)]);
+            if n > 2 {
+                let mut worst: Vec<_> = diffs[n.saturating_sub(2)..].to_vec();
+                worst.reverse();
+                line(ui, "Biggest gaps:", &worst);
+            }
+            let mut deadly: Vec<(&Row, f64)> = a
+                .splits
+                .iter()
+                .filter(|r| !matches!(r.cat, Cat::FortBlind) && r.cmp.mine.entries >= 3)
+                .filter_map(|r| Some((r, r.cmp.mine.death_rate()? - r.cmp.others.death_rate()?)))
+                .filter(|x| x.1 > 0.0)
+                .collect();
+            deadly.sort_by(|x, y| y.1.total_cmp(&x.1));
+            match deadly.first() {
+                Some((r, _)) => {
+                    ui.label(format!(
+                        "You die more than {them} most in {}: {} of the time vs {}",
+                        r.cat.label(),
+                        opt(r.cmp.mine.death_rate(), fmt::pct),
+                        opt(r.cmp.others.death_rate(), fmt::pct)
+                    ));
+                }
+                None => {
+                    ui.label(format!("You don't die more often than {them} in any split."));
+                }
+            }
+        });
+    }
+
     // ---------- Splits ----------
 
     fn splits_page(&mut self, ui: &mut Ui, _d: &PlayerData) {
@@ -1051,10 +1776,18 @@ impl App {
             ui.horizontal(|ui| {
                 let rows: Vec<&Row> = a.splits.iter().filter(|r| !matches!(r.cat, Cat::FortBlind)).collect();
                 let labels: Vec<String> = rows.iter().map(|r| r.cat.label()).collect();
-                let vals: Vec<Option<f64>> = rows.iter().map(|r| r.cmp.percentile()).collect();
-                charts::radar(ui, &labels, &vals, 260.0);
+                let vals: Vec<Option<f64>> = rows.iter().map(|r| r.radar.0).collect();
+                let theirs: Option<Vec<Option<f64>>> = self.comparing_player().then(|| rows.iter().map(|r| r.radar.1).collect());
+                charts::radar(ui, &labels, &vals, theirs.as_deref(), 260.0);
                 ui.vertical(|ui| {
                     ui.add_space(20.0);
+                    if theirs.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("■ You").color(theme::ACCENT).font(theme::bold(14.0)));
+                            ui.label(RichText::new(format!("■ {}", self.target_name())).color(theme::THEM).font(theme::bold(14.0)));
+                        });
+                        ui.label(RichText::new(format!("Both placed against {}.", self.rank_name())).color(theme::DIM));
+                    }
                     ui.label(RichText::new("Further out = faster than more players.").color(theme::DIM));
                     ui.label(RichText::new("The middle ring is the median player.").color(theme::DIM));
                     ui.add_space(8.0);
@@ -1069,24 +1802,30 @@ impl App {
             });
         });
         ui.add_space(12.0);
-        card(ui, |ui| split_table(ui, "splits", &a.splits, self.mode == Mode::Public));
+        let t = self.table_target();
+        card(ui, |ui| split_table(ui, "splits", &a.splits, self.mode == Mode::Public && !t.player, &t));
         ui.add_space(12.0);
         self.insights(ui);
         ui.add_space(8.0);
-        explain(ui, self.mode, self.rules());
+        explain(ui, self.mode, self.rules(), self.comparing_player());
+    }
+
+    fn table_target(&self) -> Target {
+        Target { name: self.target_name(), player: self.comparing_player() }
     }
 
     fn types_page(&mut self, ui: &mut Ui) {
         let Some(a) = &self.analysis else { return };
         heading(ui, "Overworld by structure");
         ui.label(RichText::new(format!("Overworld split time for each seed type. {}", self.compare_label())).color(theme::DIM));
-        card(ui, |ui| split_table(ui, "ows", &a.ows, false));
+        let t = self.table_target();
+        card(ui, |ui| split_table(ui, "ows", &a.ows, false, &t));
         ui.add_space(14.0);
         heading(ui, "Bastion by type");
         ui.label(RichText::new("Bastion split (entering the bastion to finding the fortress or blind travelling) for each bastion type.").color(theme::DIM));
-        card(ui, |ui| split_table(ui, "bastions", &a.bastions, false));
+        card(ui, |ui| split_table(ui, "bastions", &a.bastions, false, &t));
         ui.add_space(8.0);
-        explain(ui, self.mode, self.rules());
+        explain(ui, self.mode, self.rules(), self.comparing_player());
     }
 
     // ---------- Matches ----------
@@ -1110,7 +1849,7 @@ impl App {
                 .frame(egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(egui::Margin::same(18)))
                 .show(&ctx, |ui| {
                     ui.set_width(width);
-                    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| self.match_detail(ui, m, &name, &uuid));
+                    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| self.match_detail(ui, m, &name, &uuid));
                 });
             if resp.should_close() {
                 self.selected_match = None;
@@ -1118,7 +1857,7 @@ impl App {
         }
         card(ui, |ui| {
             egui::Grid::new("matches").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-                for h in ["When", "Type", "Opponent", "Result", "Time", "Elo", "Deaths", "Seed", ""] {
+                for h in ["When", "Type", "Opponents", "Result", "Time", "Elo", "Deaths", "Seed", ""] {
                     ui.label(RichText::new(h).color(theme::DIM));
                 }
                 ui.end_row();
@@ -1126,11 +1865,19 @@ impl App {
                     ui.label(fmt::ago(m.m.date)).on_hover_text(fmt::date_time(m.m.date));
                     let (t, c) = type_tag(m.m.match_type);
                     ui.label(RichText::new(t).color(c));
-                    match m.m.opponents(&uuid).next() {
-                        Some(o) => player_link(ui, &o.nickname, &mut self.open_player),
-                        None => {
-                            ui.label(RichText::new("solo").color(theme::DIM));
-                        }
+                    let opps: Vec<&model::Player> = m.m.opponents(&uuid).collect();
+                    if opps.is_empty() {
+                        ui.label(RichText::new("solo").color(theme::DIM));
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (i, o) in opps.iter().enumerate() {
+                                if i > 0 {
+                                    ui.label(RichText::new(", ").color(theme::DIM));
+                                }
+                                player_link(ui, &o.nickname, &mut self.open_player);
+                            }
+                        });
                     }
                     let (txt, col) = match m.outcome(&uuid) {
                         Outcome::Win => ("Won", theme::GOOD),
@@ -1186,9 +1933,10 @@ impl App {
         let events = |u: &str| -> Vec<(u64, &str)> {
             m.m.timelines.iter().filter(|t| t.uuid == u).map(|t| (t.time, t.kind.as_str())).collect()
         };
+        let name_of = |u: &str| m.m.players.iter().find(|p| p.uuid == u).map(|p| p.nickname.clone()).unwrap_or_else(|| "?".into());
+        let opp_names: Vec<String> = m.opps.iter().map(|(u, _)| name_of(u)).collect();
         let mut lanes = vec![charts::Lane { name: my_name, splits: &m.mine, events: events(uuid), finish: m.m.completion_for(uuid) }];
-        let opp_name = m.opp.as_ref().and_then(|(u, _)| m.m.players.iter().find(|p| &p.uuid == u)).map(|p| p.nickname.clone());
-        if let (Some((ou, os)), Some(name)) = (&m.opp, &opp_name) {
+        for ((ou, os), name) in m.opps.iter().zip(&opp_names) {
             lanes.push(charts::Lane { name, splits: os, events: events(ou), finish: m.m.completion_for(ou) });
         }
         ui.add_space(6.0);
@@ -1198,15 +1946,14 @@ impl App {
         egui::Grid::new("mdetail").striped(true).spacing([22.0, 4.0]).show(ui, |ui| {
             ui.label(RichText::new("Split").color(theme::DIM));
             ui.label(RichText::new(my_name).color(theme::DIM));
-            if let Some(n) = &opp_name {
+            for n in &opp_names {
                 ui.label(RichText::new(n).color(theme::DIM));
-                ui.label(RichText::new("Diff").color(theme::DIM));
             }
             ui.end_row();
             for k in SplitKind::ALL {
                 let mine: Vec<_> = m.mine.iter().filter(|s| s.kind == k).collect();
-                let theirs: Vec<_> = m.opp.as_ref().map(|(_, s)| s.iter().filter(|s| s.kind == k).collect()).unwrap_or_default();
-                if mine.is_empty() && theirs.is_empty() {
+                let theirs: Vec<Vec<&crate::splits::Split>> = m.opps.iter().map(|(_, s)| s.iter().filter(|s| s.kind == k).collect()).collect();
+                if mine.is_empty() && theirs.iter().all(|t| t.is_empty()) {
                     continue;
                 }
                 ui.label(k.name());
@@ -1231,14 +1978,17 @@ impl App {
                     ui.label(RichText::new(txt.join(", ")).color(if died { theme::BAD } else { theme::TEXT }));
                 };
                 cell(ui, &mine);
-                if opp_name.is_some() {
-                    cell(ui, &theirs);
-                    let a = mine.iter().find(|s| s.finished).map(|s| s.duration() as f64);
-                    let b = theirs.iter().find(|s| s.finished).map(|s| s.duration() as f64);
-                    match (a, b) {
-                        (Some(a), Some(b)) => ui.label(RichText::new(fmt::delta(a - b)).color(diff_colour(a - b, true))),
-                        _ => ui.label(""),
-                    };
+                // each opponent's time, with how you compare: "you +7.6s" = you were 7.6 s slower
+                let a = mine.iter().find(|s| s.finished).map(|s| s.duration() as f64);
+                for t in &theirs {
+                    ui.horizontal(|ui| {
+                        cell(ui, t);
+                        let b = t.iter().find(|s| s.finished).map(|s| s.duration() as f64);
+                        if let (Some(a), Some(b)) = (a, b) {
+                            ui.label(RichText::new(format!("you {}", fmt::delta(a - b))).size(12.5).color(diff_colour(a - b, true)))
+                                .on_hover_text("Your first time through this split minus theirs (negative = you were faster)");
+                        }
+                    });
                 }
                 ui.end_row();
             }
@@ -1265,67 +2015,74 @@ impl App {
         });
         let ms = self.mode_matches(d);
         let rules = self.rules();
-        let mut kept: Vec<(f64, f64)> = vec![];
-        let mut dropped: Vec<(f64, f64)> = vec![];
-        let fmt_y: Box<dyn Fn(f64) -> String>;
-        let mut invert = false;
-        match self.metric {
-            Metric::Elo => {
-                for (idx, m) in ms.iter().rev().enumerate() {
-                    if let Some(c) = m.m.change_for(&uuid)
-                        && let (Some(e), Some(ch)) = (c.elo, c.change)
-                    {
-                        kept.push((idx as f64, (e + ch) as f64));
-                    }
-                }
-                fmt_y = Box::new(|y| format!("{y:.0}"));
+        let metric = self.metric;
+        let (fmt_y, invert): (Box<dyn Fn(f64) -> String>, bool) = match metric {
+            Metric::Elo => (Box::new(|y| format!("{y:.0}")), false),
+            _ => (Box::new(fmt::time_f), true),
+        };
+        // x = position in your matches (oldest first), so gaps between sessions don't stretch
+        // the graph; when comparing with someone, real dates, so both fit on one timeline
+        let target = if self.comparing_player() { self.compare_data() } else { None };
+        let by_date = target.is_some();
+        let dates: Vec<i64> = ms.iter().rev().map(|m| m.m.date).collect();
+        let x_of = |date: i64| -> Option<f64> {
+            if by_date {
+                return Some(date as f64);
             }
-            Metric::Finish => {
-                for (idx, m) in ms.iter().rev().enumerate() {
-                    if let Some(t) = m.m.completion_for(&uuid) {
-                        let died = m.deaths() > 0;
-                        if died && rules.exclude_deaths { &mut dropped } else { &mut kept }.push((idx as f64, t as f64));
-                    }
-                }
-                fmt_y = Box::new(fmt::time_f);
-                invert = true;
+            let i = dates.partition_point(|&d| d < date);
+            if i < dates.len() && dates[i] == date {
+                return Some(i as f64);
             }
-            Metric::Split(k) => {
-                for (idx, m) in ms.iter().rev().enumerate() {
-                    for s in m.mine.iter().filter(|s| s.kind == k && s.finished) {
-                        let died = s.deaths > 0;
-                        if died && rules.exclude_deaths { &mut dropped } else { &mut kept }.push((idx as f64, s.duration() as f64));
-                    }
-                }
-                if rules.drop_outliers {
-                    let times: Vec<u64> = kept.iter().map(|p| p.1 as u64).collect();
-                    if let Some(cut) = stats::outlier_cut(&times) {
-                        let (keep, out): (Vec<_>, Vec<_>) = kept.into_iter().partition(|p| p.1 as u64 <= cut);
-                        kept = keep;
-                        dropped.extend(out);
-                    }
-                }
-                fmt_y = Box::new(fmt::time_f);
-                invert = true;
+            if i == 0 || i >= dates.len() {
+                return None;
             }
-        }
-        // rolling average over the last 10 kept points
-        let avg: Vec<(f64, f64)> = (0..kept.len())
-            .map(|i| {
-                let w = &kept[i.saturating_sub(9)..=i];
-                (kept[i].0, w.iter().map(|p| p.1).sum::<f64>() / w.len() as f64)
+            let (a, b) = (dates[i - 1] as f64, dates[i] as f64);
+            Some(i as f64 - 1.0 + (date as f64 - a) / (b - a).max(1.0))
+        };
+        let (mine_kept, mine_dropped) = graph_points(&ms, &uuid, metric, rules);
+        let to_x = |pts: &[(i64, f64)]| -> Vec<(f64, f64)> { pts.iter().filter_map(|&(d, y)| Some((x_of(d)?, y))).collect() };
+        let kept = to_x(&mine_kept);
+        let dropped = to_x(&mine_dropped);
+        let avg = to_x(&rolling(&mine_kept));
+        // the compared-with player's average of their last 10, on the same timeline
+        let their_avg: Vec<(f64, f64)> = target
+            .as_ref()
+            .map(|t| {
+                let t = t.lock().unwrap();
+                let their_uuid = t.profile.as_ref().map(|p| p.uuid.clone()).unwrap_or_default();
+                let tms = self.mode_matches(&t);
+                let (k, _) = graph_points(&tms, &their_uuid, metric, rules);
+                to_x(&rolling(&k))
             })
-            .collect();
+            .unwrap_or_default();
         let series = [
             charts::Series { points: &kept, colour: theme::ACCENT.gamma_multiply(0.7), dots: true },
             charts::Series { points: &dropped, colour: theme::BAD.gamma_multiply(0.8), dots: true },
             charts::Series { points: &avg, colour: theme::GOOD, dots: false },
+            charts::Series { points: &their_avg, colour: theme::THEM, dots: false },
         ];
-        let dates: Vec<i64> = ms.iter().rev().map(|m| m.m.date).collect();
-        let fmt_x = |x: f64| dates.get(x.round().max(0.0) as usize).map(|d| fmt::date(*d)).unwrap_or_default();
-        let fmt_x_long = |x: f64| dates.get(x.round().max(0.0) as usize).map(|d| fmt::date_time(*d)).unwrap_or_default();
+        let fmt_x = |x: f64| {
+            if by_date {
+                return fmt::date(x as i64);
+            }
+            dates.get(x.round().max(0.0) as usize).map(|d| fmt::date(*d)).unwrap_or_default()
+        };
+        let fmt_x_long = |x: f64| {
+            if by_date {
+                return fmt::date_time(x as i64);
+            }
+            dates.get(x.round().max(0.0) as usize).map(|d| fmt::date_time(*d)).unwrap_or_default()
+        };
         card(ui, |ui| charts::line_chart(ui, &series, 360.0, &*fmt_y, &fmt_x, &fmt_x_long, invert));
-        let mut legend = vec!["One dot per match, oldest on the left".to_string(), "green line: average of the last 10".to_string()];
+        let first = if by_date { "One dot per match, by date" } else { "One dot per match, oldest on the left" };
+        let mut legend = vec![first.to_string(), "green line: your average of the last 10".to_string()];
+        if target.is_some() {
+            legend.push(if their_avg.is_empty() {
+                format!("{} has nothing to plot here", self.target_name())
+            } else {
+                format!("orange line: {}'s average of their last 10", self.target_name())
+            });
+        }
         if !dropped.is_empty() {
             legend.push(format!("red: {} left out (death{})", dropped.len(), if rules.drop_outliers { " or outlier" } else { "" }));
         }
@@ -1357,12 +2114,22 @@ impl App {
         let want = (self.lb_kind, self.lb_season);
         if self.lb.as_ref().is_none_or(|(k, s, _)| (*k, *s) != want) {
             let api = self.api.clone();
+            let names = self.names.clone();
             let (kind, season) = want;
             let f = loader::fetch(
-                move || match kind {
-                    LbKind::Elo => api.leaderboard(season).map(LbData::Board),
-                    LbKind::Phase => api.phase_leaderboard(season).map(LbData::Board),
-                    LbKind::Records => api.record_leaderboard(season).map(LbData::Records),
+                move || {
+                    let r = match kind {
+                        LbKind::Elo => api.leaderboard(season).map(LbData::Board),
+                        LbKind::Phase => api.phase_leaderboard(season).map(LbData::Board),
+                        LbKind::Records => api.record_leaderboard(season).map(LbData::Records),
+                    };
+                    let now = fmt::now();
+                    match &r {
+                        Ok(LbData::Board(lb)) => lb.users.iter().for_each(|u| names.add(&u.nickname, &u.uuid, u.elo, now)),
+                        Ok(LbData::Records(rs)) => rs.iter().for_each(|e| names.add_player(&e.user, e.date)),
+                        Err(_) => {}
+                    }
+                    r
                 },
                 waker(ui.ctx()),
             );
@@ -1432,8 +2199,21 @@ impl App {
     fn race_page(&mut self, ui: &mut Ui) {
         if self.race.as_ref().is_none_or(|(id, _)| *id != self.race_id) {
             let api = self.api.clone();
+            let names = self.names.clone();
             let id = self.race_id;
-            self.race = Some((id, loader::fetch(move || api.weekly_race(id), waker(ui.ctx()))));
+            self.race = Some((
+                id,
+                loader::fetch(
+                    move || {
+                        let r = api.weekly_race(id);
+                        if let Ok(race) = &r {
+                            race.leaderboard.iter().for_each(|e| names.add_player(&e.player, 0));
+                        }
+                        r
+                    },
+                    waker(ui.ctx()),
+                ),
+            ));
         }
         let f = self.race.as_ref().unwrap().1.clone();
         let g = f.lock().unwrap();
@@ -1496,7 +2276,18 @@ impl App {
         });
         if self.live.is_none() {
             let api = self.api.clone();
-            self.live = Some(loader::fetch(move || api.live(), waker(ui.ctx())));
+            let names = self.names.clone();
+            self.live = Some(loader::fetch(
+                move || {
+                    let r = api.live();
+                    if let Ok(live) = &r {
+                        let now = fmt::now();
+                        live.matches.iter().flat_map(|m| &m.players).for_each(|p| names.add_player(p, now));
+                    }
+                    r
+                },
+                waker(ui.ctx()),
+            ));
         }
         let f = self.live.clone().unwrap();
         let g = f.lock().unwrap();
@@ -1620,14 +2411,30 @@ impl App {
                     ui.end_row();
 
                     ui.label("Comparison sample");
-                    egui::ComboBox::from_id_salt("target").selected_text(format!("{} matches", draft.baseline_target)).show_ui(ui, |ui| {
-                        for n in [1000, 3000, 6000, 10000] {
-                            ui.selectable_value(&mut draft.baseline_target, n, format!("{n} matches"));
-                        }
+                    ui.vertical(|ui| {
+                        let mine = draft.my_tier;
+                        let have = self.compare_season().map(|s| self.baseline.get(s).per_tier).unwrap_or_default();
+                        egui::Grid::new("sample-ranks").spacing([12.0, 4.0]).show(ui, |ui| {
+                            for (i, t) in Tier::ALL.iter().enumerate() {
+                                let is_mine = mine == Some(*t);
+                                let name = if is_mine { format!("{} (your rank)", t.name()) } else { t.name().to_string() };
+                                ui.label(RichText::new(name).color(theme::tier_colour(*t)));
+                                let v = if is_mine { &mut draft.sample_mine } else { &mut draft.sample_ranks[i] };
+                                ui.add(egui::DragValue::new(v).range(0..=20000).speed(50).suffix(" matches"));
+                                ui.label(RichText::new(format!("{} collected", have[i])).size(12.0).color(theme::DIM));
+                                ui.end_row();
+                            }
+                        });
                     });
                     ui.end_row();
                     ui.label("");
-                    ui.label(RichText::new("Collected in the background from spare API requests, up to about 480 matches per 10 minutes when you're not looking anyone up. Kept on disk.").size(12.0).color(theme::DIM));
+                    ui.vertical(|ui| {
+                        ui.set_max_width(380.0);
+                        ui.add(
+                            egui::Label::new(RichText::new("Collected in the background from spare API requests, only downloading matches for ranks that still need more (up to about 480 per 10 minutes when you're not looking anyone up). Your rank follows your default player.").size(12.0).color(theme::DIM))
+                                .wrap(),
+                        );
+                    });
                     ui.end_row();
                 });
                 ui.add_space(10.0);
@@ -1654,9 +2461,72 @@ impl App {
     }
 }
 
-fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool) {
+/// (date, value) points for a graph: kept, and left out by the rules (deaths, outliers).
+fn graph_points(ms: &[&MyMatch], uuid: &str, metric: Metric, rules: Rules) -> (Vec<(i64, f64)>, Vec<(i64, f64)>) {
+    let mut kept = vec![];
+    let mut dropped = vec![];
+    for m in ms.iter().rev() {
+        let date = m.m.date;
+        match metric {
+            Metric::Elo => {
+                if let Some(c) = m.m.change_for(uuid)
+                    && let (Some(e), Some(ch)) = (c.elo, c.change)
+                {
+                    kept.push((date, (e + ch) as f64));
+                }
+            }
+            Metric::Finish => {
+                if let Some(t) = m.m.completion_for(uuid) {
+                    let died = m.deaths() > 0;
+                    if died && rules.exclude_deaths { &mut dropped } else { &mut kept }.push((date, t as f64));
+                }
+            }
+            Metric::Split(k) => {
+                for s in m.mine.iter().filter(|s| s.kind == k && s.finished) {
+                    let died = s.deaths > 0;
+                    if died && rules.exclude_deaths { &mut dropped } else { &mut kept }.push((date, s.duration() as f64));
+                }
+            }
+        }
+    }
+    if matches!(metric, Metric::Split(_)) && rules.drop_outliers {
+        let times: Vec<u64> = kept.iter().map(|p| p.1 as u64).collect();
+        if let Some(cut) = stats::outlier_cut(&times) {
+            let (keep, out): (Vec<_>, Vec<_>) = kept.into_iter().partition(|p| p.1 as u64 <= cut);
+            kept = keep;
+            dropped.extend(out);
+        }
+    }
+    (kept, dropped)
+}
+
+/// Average of the last 10 points at each point.
+fn rolling(pts: &[(i64, f64)]) -> Vec<(i64, f64)> {
+    (0..pts.len())
+        .map(|i| {
+            let w = &pts[i.saturating_sub(9)..=i];
+            (pts[i].0, w.iter().map(|p| p.1).sum::<f64>() / w.len() as f64)
+        })
+        .collect()
+}
+
+/// What a split table compares you with.
+struct Target {
+    /// "Gold players" or the player's name.
+    name: String,
+    player: bool,
+}
+
+fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool, target: &Target) {
     egui::Grid::new(id).striped(true).spacing([20.0, 7.0]).show(ui, |ui| {
-        let mut heads = vec!["", "You", "Others", "Difference", "Faster than", "Runs", "You died in", "Others died in", "Deaths vs others"];
+        let them_died = format!("{} died in", target.name);
+        let deaths_vs = if target.player { format!("Deaths vs {}", target.name) } else { "Deaths vs them".to_string() };
+        let mut heads: Vec<&str> = vec!["", "You", &target.name, "Difference"];
+        heads.push(if target.player { "Runs (you / them)" } else { "Faster than" });
+        if !target.player {
+            heads.push("Runs");
+        }
+        heads.extend([ "You died in", them_died.as_str(), deaths_vs.as_str()]);
         if h2h {
             heads.push("vs your opponent");
         }
@@ -1684,12 +2554,17 @@ fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool) {
                 Some(d) => ui.label(RichText::new(format!("{} {}", fmt::pct_signed(d), if d < 0.0 { "faster" } else { "slower" }).replace(['-', '+'], "")).color(diff_colour(d, true))),
                 None => ui.label("–"),
             };
-            let p = c.percentile();
-            ui.horizontal(|ui| {
-                charts::percentile_bar(ui, p, 90.0).on_hover_text("Share of the comparison group's splits that were slower than your average");
-                ui.label(opt(p, fmt::pct));
-            });
-            ui.label(c.mine.times.len().to_string()).on_hover_text(format!("{} times counted out of {} entries", c.mine.times.len(), c.mine.entries));
+            if target.player {
+                ui.label(format!("{} / {}", c.mine.times.len(), c.others.times.len()))
+                    .on_hover_text(format!("Times counted: you {} of {} entries, them {} of {}", c.mine.times.len(), c.mine.entries, c.others.times.len(), c.others.entries));
+            } else {
+                let p = c.percentile();
+                ui.horizontal(|ui| {
+                    charts::percentile_bar(ui, p, 90.0).on_hover_text("Share of the comparison group's splits that were slower than your average");
+                    ui.label(opt(p, fmt::pct));
+                });
+                ui.label(c.mine.times.len().to_string()).on_hover_text(format!("{} times counted out of {} entries", c.mine.times.len(), c.mine.entries));
+            }
             match c.mine.death_rate() {
                 Some(rate) => ui.label(format!("{} ({} of {})", fmt::pct(rate), c.mine.died_in, c.mine.entries)),
                 None => ui.label("–"),
@@ -1714,20 +2589,24 @@ fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool) {
     });
 }
 
-fn explain(ui: &mut Ui, mode: Mode, rules: Rules) {
+fn explain(ui: &mut Ui, mode: Mode, rules: Rules, vs_player: bool) {
     let mut lines = vec![
-        "You / Others: average split time. Hover for the median and how many were left out.".to_string(),
-        "Faster than: share of the comparison group's splits slower than your average (50% = median player).".to_string(),
-        "Died in: share of times you entered the split and died at least once in it. Death resets (dying on purpose after setting your spawn) never count as deaths.".to_string(),
+        "Times are averages per split. Hover for the median and how many were left out.".to_string(),
     ];
+    if !vs_player {
+        lines.push("Faster than: share of the comparison group's splits slower than your average (50% = median player).".to_string());
+    }
+    lines.extend([
+        "Died in: share of times the split was entered and had at least one death in it. Death resets (dying on purpose after setting your spawn) never count as deaths.".to_string(),
+    ]);
     if rules.exclude_deaths {
         lines.push("Splits with a death are left out of the times (yours and others'), but still counted in the death columns.".into());
     }
     if rules.drop_outliers {
         lines.push("Outliers: splits slower than median + 3.5 × the typical spread (MAD) are left out, so an AFK split doesn't drag your average. Fast splits are never removed.".into());
     }
-    if mode == Mode::Private {
-        lines.push("Others are ranked players: private room data isn't public for everyone, so this compares your private runs with ranked runs under the same rules.".into());
+    if mode == Mode::Private && !vs_player {
+        lines.push("Players at your rank are ranked runs: private room data isn't public for everyone, so this compares your private runs with ranked runs under the same rules.".into());
     }
     for l in lines {
         ui.label(RichText::new(l).size(12.5).color(theme::DIM));

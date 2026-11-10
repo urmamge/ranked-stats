@@ -115,6 +115,7 @@ pub struct LoadArgs {
     pub include_casual: bool,
     pub current_season: Option<u32>,
     pub players_dir: PathBuf,
+    pub names: Arc<crate::names::Names>,
 }
 
 fn wanted_type(t: u8, include_casual: bool) -> bool {
@@ -260,6 +261,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             let profile = api.profile(&args.name)?;
             cache.profile = Some(profile.clone());
             set(&|d| d.profile = Some(profile.clone()));
+            args.names.add(&profile.nickname, &profile.uuid, profile.elo, crate::fmt::now());
             if let Ok(se) = api.season_elos(&args.name) {
                 cache.season_elos = se.clone();
                 set(&|d| d.season_elos = se.clone());
@@ -357,6 +359,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             }
             summaries.sort_by(|a, b| b.id.cmp(&a.id));
             summaries.dedup_by_key(|m| m.id);
+            args.names.add_matches(summaries.iter().take(300));
             cache.summaries = summaries;
             cache.save(dir, &args.name);
             if !profile.nickname.eq_ignore_ascii_case(&args.name) {
@@ -491,5 +494,42 @@ pub fn fetch<T: Send + 'static>(
         *slot.lock().unwrap() = Some(r);
         wake();
     });
+    out
+}
+
+/// A player whose saved data covers a period, so they can be compared with at no cost.
+#[derive(Clone, Debug)]
+pub struct Saved {
+    pub name: String,
+    pub uuid: String,
+    pub elo: Option<i32>,
+    /// Matches in the period (public and private).
+    pub matches: usize,
+}
+
+/// Players saved far enough back for this period: someone saved for 90 days also counts for
+/// 30 days, but not the other way round.
+pub fn saved_players(dir: &std::path::Path, since: i64, season_only: Option<u32>, include_casual: bool) -> Vec<Saved> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out: Vec<Saved> = entries
+        .flatten()
+        .filter_map(|e| {
+            let cache: PlayerCache = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let p = cache.profile?;
+            if cache.complete_since > since {
+                return None;
+            }
+            let matches = cache
+                .summaries
+                .iter()
+                .filter(|m| m.date >= since && season_only.is_none_or(|s| m.season == Some(s)) && wanted_type(m.match_type, include_casual))
+                .count();
+            Some(Saved { name: p.nickname, uuid: p.uuid, elo: p.elo, matches })
+        })
+        .collect();
+    // the same player can be saved under an old and a new name
+    out.sort_by(|a, b| a.uuid.cmp(&b.uuid).then(b.matches.cmp(&a.matches)));
+    out.dedup_by(|a, b| a.uuid == b.uuid);
+    out.sort_by(|a, b| b.elo.unwrap_or(0).cmp(&a.elo.unwrap_or(0)).then(a.name.cmp(&b.name)));
     out
 }

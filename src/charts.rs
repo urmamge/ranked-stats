@@ -21,7 +21,7 @@ pub fn percentile_bar(ui: &mut Ui, p: Option<f64>, width: f32) -> egui::Response
 }
 
 /// Ranked Cards-style polygon: one spoke per split, further out = faster than more players.
-pub fn radar(ui: &mut Ui, labels: &[String], values: &[Option<f64>], size: f32) {
+pub fn radar(ui: &mut Ui, labels: &[String], values: &[Option<f64>], theirs: Option<&[Option<f64>]>, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size + 220.0, size + 70.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let c = rect.center();
@@ -38,6 +38,13 @@ pub fn radar(ui: &mut Ui, labels: &[String], values: &[Option<f64>], size: f32) 
     }
     for i in 0..n {
         painter.line_segment([c, at(i, 1.0)], Stroke::new(1.0, theme::BORDER));
+    }
+    if let Some(t) = theirs {
+        let pts: Vec<Pos2> = (0..n).map(|i| at(i, t[i].unwrap_or(0.0).max(0.02) as f32)).collect();
+        painter.add(Shape::closed_line(pts.clone(), Stroke::new(2.5, theme::THEM)));
+        for p in &pts {
+            painter.circle_filled(*p, 3.5, theme::THEM);
+        }
     }
     let pts: Vec<Pos2> = (0..n).map(|i| at(i, values[i].unwrap_or(0.0).max(0.02) as f32)).collect();
     painter.add(Shape::convex_polygon(pts.clone(), theme::ACCENT.gamma_multiply(0.25), Stroke::NONE));
@@ -182,7 +189,12 @@ pub struct Lane<'a> {
 pub fn match_lanes(ui: &mut Ui, lanes: &[Lane], end_ms: u64) {
     let width = ui.available_width();
     let lane_h = 30.0;
-    let label_w = 120.0;
+    // wide enough for the longest name
+    let label_w = lanes
+        .iter()
+        .map(|l| ui.painter().layout_no_wrap(l.name.to_string(), FontId::proportional(14.0), theme::TEXT).size().x)
+        .fold(60.0f32, f32::max)
+        + 14.0;
     let height = lanes.len() as f32 * (lane_h + 10.0) + 24.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);

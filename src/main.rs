@@ -6,8 +6,10 @@ mod baseline;
 mod charts;
 mod config;
 mod fmt;
+mod heads;
 mod loader;
 mod model;
+mod names;
 #[cfg(debug_assertions)]
 mod selftest;
 mod splits;
