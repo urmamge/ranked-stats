@@ -79,7 +79,7 @@ struct Stat {
 /// Mojang stopped giving them out, so this is the closest there is.)
 fn joined_stat(pr: &model::Profile) -> Stat {
     let f = pr.timestamp.first_online;
-    st("Joined Ranked", opt(f, fmt::full_date), f.map(|x| x as f64), 0, "First time this account played MCSR Ranked")
+    st("Joined Ranked", opt(f, |t| format!("{} ({} days ago)", fmt::full_date(t), (fmt::now() - t) / 86400)), f.map(|x| x as f64), 0, "When this account was made on MCSR Ranked (its first time online)")
 }
 
 fn st(label: &'static str, text: String, num: Option<f64>, better: i8, hint: &'static str) -> Stat {
