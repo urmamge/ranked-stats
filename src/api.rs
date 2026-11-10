@@ -173,6 +173,10 @@ impl Api {
         self.get(&url)
     }
 
+    pub fn cached_match_exists(&self, id: u64) -> bool {
+        self.match_cache.join(format!("{id}.json")).exists()
+    }
+
     pub fn cached_match(&self, id: u64) -> Option<Match> {
         let text = std::fs::read_to_string(self.match_cache.join(format!("{id}.json"))).ok()?;
         serde_json::from_str(&text).ok()

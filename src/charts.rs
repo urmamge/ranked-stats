@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::splits::{DEATH_EVENTS, RESET_EVENT, Split, SplitKind};
+use crate::splits::{DEATH_EVENT, DEATH_RESET_EVENT, RESET_EVENT, Split, SplitKind};
 use crate::theme;
 
 /// Percentile bar: how much of the comparison group is slower than you.
@@ -177,7 +177,8 @@ pub struct Lane<'a> {
     pub finish: Option<u64>,
 }
 
-/// One row per player: coloured blocks per split, red dots for deaths, white ticks for resets.
+/// One row per player: coloured blocks per split, red dots for deaths, hollow dots for death
+/// resets, white ticks for seed resets.
 pub fn match_lanes(ui: &mut Ui, lanes: &[Lane], end_ms: u64) {
     let width = ui.available_width();
     let lane_h = 30.0;
@@ -210,7 +211,13 @@ pub fn match_lanes(ui: &mut Ui, lanes: &[Lane], end_ms: u64) {
                 && r.contains(h)
             {
                 let state = if s.finished { "" } else { " (didn't finish)" };
-                let deaths = if s.deaths > 0 { format!(", {} death{}", s.deaths, if s.deaths > 1 { "s" } else { "" }) } else { String::new() };
+                let mut deaths = String::new();
+                if s.deaths > 0 {
+                    deaths.push_str(&format!(", {} death{}", s.deaths, if s.deaths > 1 { "s" } else { "" }));
+                }
+                if s.death_resets > 0 {
+                    deaths.push_str(&format!(", {} death reset{}", s.death_resets, if s.death_resets > 1 { "s" } else { "" }));
+                }
                 tooltip = Some(format!(
                     "{} {}{}{}\n{} → {}",
                     s.kind.name(),
@@ -224,9 +231,12 @@ pub fn match_lanes(ui: &mut Ui, lanes: &[Lane], end_ms: u64) {
         }
         for (t, kind) in &lane.events {
             let x = x_at(*t);
-            if DEATH_EVENTS.contains(kind) {
+            if *kind == DEATH_EVENT {
                 painter.circle_filled(pos2(x, top + lane_h / 2.0), 5.0, theme::BAD);
                 painter.circle_stroke(pos2(x, top + lane_h / 2.0), 5.0, Stroke::new(1.5, theme::BG));
+            } else if *kind == DEATH_RESET_EVENT {
+                painter.circle_filled(pos2(x, top + lane_h / 2.0), 5.0, theme::BG);
+                painter.circle_stroke(pos2(x, top + lane_h / 2.0), 4.5, Stroke::new(2.0, theme::TEXT));
             } else if *kind == RESET_EVENT {
                 painter.line_segment([pos2(x, top - 3.0), pos2(x, top + lane_h + 3.0)], Stroke::new(3.0, theme::TEXT));
             }

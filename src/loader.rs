@@ -1,13 +1,49 @@
 //! Loads a player's profile and matches on a worker thread.
+//!
+//! Every player's profile and match list is saved (`players/<name>.json`) next to the match
+//! cache, so a player opens instantly from disk, and only matches newer than the saved list
+//! are asked for. When the API limit is used up, the saved data is still shown.
+//! Downloading more than a few matches waits for the user to confirm (see `Confirm`), and can
+//! be cancelled, so a misclick on a top player can't burn the whole request budget.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, Res};
 use crate::baseline::Baseline;
-use crate::model::{self, Profile};
-use crate::stats::{self, MyMatch};
+use crate::model::{self, Match, Profile};
+use crate::stats::MyMatch;
+
+/// Downloads up to this many new matches without asking.
+const ASK_ABOVE: usize = 10;
+/// Lists up to this many pages without asking.
+const ASK_LISTING_ABOVE: usize = 5;
+/// Listing pages (100 matches each) per load, so listing a huge history can't run away.
+const MAX_PAGES: usize = 80;
+
+#[derive(Clone, Debug)]
+pub struct Confirm {
+    /// Some = asking before listing the match history: estimated requests for that.
+    /// None = asking before downloading `to_download` matches (exact).
+    pub listing: Option<usize>,
+    /// Matches in the period that aren't saved yet (one request each); an estimate when
+    /// `listing` is Some (ranked and casual only: private rooms aren't counted anywhere).
+    pub to_download: usize,
+    /// Matches in the period already saved.
+    pub saved: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decision {
+    /// Download the newest n (all of them when n >= to_download).
+    Download(usize),
+    Cancel,
+}
 
 #[derive(Default)]
 pub struct PlayerData {
@@ -15,141 +51,432 @@ pub struct PlayerData {
     pub profile: Option<Profile>,
     /// (season, final Elo), oldest first.
     pub season_elos: Vec<(u32, i32)>,
-    /// Newest first, public and private together.
+    /// Newest first, public and private together, within the period.
     pub matches: Vec<MyMatch>,
     pub progress: Option<String>,
+    /// Waiting for the API limit to reset, until then.
+    pub waiting_until: Option<Instant>,
+    pub confirm: Option<Confirm>,
+    /// Something to tell the user that isn't an error, e.g. "showing saved data".
+    pub notice: Option<String>,
     pub error: Option<String>,
     pub done: bool,
 }
 
+#[derive(Default)]
+pub struct Control {
+    pub cancel: AtomicBool,
+    pub decision: Mutex<Option<Decision>>,
+}
+
+#[derive(Clone)]
+pub struct PlayerHandle {
+    pub data: Shared<PlayerData>,
+    pub ctl: Arc<Control>,
+}
+
 pub type Shared<T> = Arc<Mutex<T>>;
 
-/// Matches each tab wants, and a page cap so a huge history can't eat the request budget.
-const MAX_PAGES: usize = 40;
+/// What's saved about a player between runs.
+#[derive(Serialize, Deserialize, Default)]
+struct PlayerCache {
+    profile: Option<Profile>,
+    season_elos: Vec<(u32, i32)>,
+    /// Match list entries (no timelines), newest first.
+    summaries: Vec<Match>,
+    /// The list is complete from this unix time up to the newest entry (0 = whole history).
+    complete_since: i64,
+}
 
-pub fn load_player(
-    api: Arc<Api>,
-    baseline: Arc<Baseline>,
-    name: String,
-    count: usize,
-    include_casual: bool,
+fn cache_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    dir.join(format!("{}.json", safe.to_lowercase()))
+}
+
+impl PlayerCache {
+    fn load(dir: &std::path::Path, name: &str) -> Option<PlayerCache> {
+        serde_json::from_str(&std::fs::read_to_string(cache_path(dir, name)).ok()?).ok()
+    }
+    fn save(&self, dir: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(dir).ok();
+        if let Ok(t) = serde_json::to_string(self) {
+            let _ = std::fs::write(cache_path(dir, name), t);
+        }
+    }
+}
+
+pub struct LoadArgs {
+    pub name: String,
+    /// Oldest match date wanted (unix seconds; 0 = lifetime).
+    pub since: i64,
+    pub period: crate::config::Period,
+    /// When the current season started (unix seconds), for estimates.
+    pub season_start: Option<i64>,
+    pub include_casual: bool,
+    pub current_season: Option<u32>,
+    pub players_dir: PathBuf,
+}
+
+fn wanted_type(t: u8, include_casual: bool) -> bool {
+    t == model::RANKED || t == model::PRIVATE || (include_casual && t == model::CASUAL)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    /// `stop` returned true (the stopping match isn't included).
+    Stopped,
+    /// Listed the whole history.
+    RanOut,
+    /// Hit the page cap or was cancelled.
+    Cut,
+}
+
+/// Walks a player's match list newest first, season by season (the API lists one season per
+/// request), from `season`/`before`, until `stop` says so or the history runs out.
+fn walk(
+    api: &Api,
+    name: &str,
+    mut season: Option<u32>,
+    mut before: Option<u64>,
     current_season: Option<u32>,
-    wake: impl Fn() + Send + 'static,
-) -> Shared<PlayerData> {
-    let data = Arc::new(Mutex::new(PlayerData { name: name.clone(), ..Default::default() }));
-    let out = data.clone();
-    baseline.busy.fetch_add(1, Ordering::Relaxed);
+    pages: &mut usize,
+    ctl: &Control,
+    stop: &dyn Fn(&Match) -> bool,
+    progress: &dyn Fn(usize),
+) -> Res<(Vec<Match>, End)> {
+    let mut out = vec![];
+    loop {
+        if *pages >= MAX_PAGES || ctl.cancel.load(Ordering::Relaxed) {
+            return Ok((out, End::Cut));
+        }
+        progress(out.len());
+        let page = api.user_matches(name, season, before)?;
+        *pages += 1;
+        let this = season.or_else(|| page.iter().filter_map(|m| m.season).max()).or(current_season);
+        let full = page.len() >= 100;
+        before = page.iter().map(|m| m.id).min();
+        for m in page {
+            if stop(&m) {
+                return Ok((out, End::Stopped));
+            }
+            out.push(m);
+        }
+        if !full {
+            // last page of this season: go back one
+            match this {
+                Some(s) if s > 1 => {
+                    season = Some(s - 1);
+                    before = None;
+                }
+                _ => return Ok((out, End::RanOut)),
+            }
+        } else {
+            season = this;
+        }
+    }
+}
+
+pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake: impl Fn() + Send + 'static) -> PlayerHandle {
+    let data = Arc::new(Mutex::new(PlayerData { name: args.name.clone(), ..Default::default() }));
+    let ctl = Arc::new(Control::default());
+    let handle = PlayerHandle { data: data.clone(), ctl: ctl.clone() };
     std::thread::spawn(move || {
         let set = |f: &dyn Fn(&mut PlayerData)| {
             f(&mut data.lock().unwrap());
             wake();
         };
-        let result: Res<()> = (|| {
-            set(&|d| d.progress = Some("Loading profile…".into()));
-            let profile = api.profile(&name)?;
-            let uuid = profile.uuid.clone();
+        let season_only = (args.period == crate::config::Period::Season).then_some(args.current_season).flatten();
+        let in_period = |m: &Match| {
+            m.date >= args.since
+                && season_only.is_none_or(|s| m.season == Some(s))
+                && wanted_type(m.match_type, args.include_casual)
+        };
+        // Waits for the user's answer to a question.
+        let ask = |c: Confirm| -> Decision {
+            set(&|d| {
+                d.progress = None;
+                d.confirm = Some(c.clone());
+            });
+            let decision = loop {
+                if let Some(dec) = ctl.decision.lock().unwrap().take() {
+                    break dec;
+                }
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    break Decision::Cancel;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            set(&|d| d.confirm = None);
+            decision
+        };
+        // downloads the user already agreed to before listing
+        let mut approved: Option<usize> = None;
+        let dir = &args.players_dir;
+
+        // 1. Whatever is saved, straight away.
+        let mut cache = PlayerCache::load(dir, &args.name).unwrap_or_default();
+        if let Some(p) = &cache.profile {
+            let uuid = p.uuid.clone();
+            let mut ms: Vec<MyMatch> = cache
+                .summaries
+                .iter()
+                .filter(|m| in_period(m))
+                .filter_map(|s| api.cached_match(s.id))
+                .map(|m| MyMatch::new(m, &uuid))
+                .collect();
+            ms.sort_by(|a, b| b.m.id.cmp(&a.m.id));
+            let (p, se) = (p.clone(), cache.season_elos.clone());
+            let mut d = data.lock().unwrap();
+            d.profile = Some(p);
+            d.season_elos = se;
+            d.matches = ms;
+            drop(d);
+            wake();
+        }
+
+        let finish = |error: Option<String>, notice: Option<String>| {
+            set(&|d| {
+                d.progress = None;
+                d.waiting_until = None;
+                d.confirm = None;
+                d.done = true;
+                if let Some(e) = &error {
+                    if d.profile.is_some() {
+                        d.notice = Some(format!("Showing saved data. {e}"));
+                    } else {
+                        d.error = Some(e.clone());
+                    }
+                }
+                if notice.is_some() {
+                    d.notice = notice.clone();
+                }
+            });
+        };
+
+        // 2. Refresh the profile and the match list (cheap: one request per 100 matches).
+        baseline.busy.fetch_add(1, Ordering::Relaxed);
+        let listed: Res<()> = (|| {
+            set(&|d| d.progress = Some("Checking for new matches…".into()));
+            let profile = api.profile(&args.name)?;
+            cache.profile = Some(profile.clone());
             set(&|d| d.profile = Some(profile.clone()));
-            if let Ok(se) = api.season_elos(&name) {
+            if let Ok(se) = api.season_elos(&args.name) {
+                cache.season_elos = se.clone();
                 set(&|d| d.season_elos = se.clone());
             }
-
-            // Page through the history, season by season (newest first), until both tabs
-            // have enough matches.
-            let mut summaries = vec![];
-            let (mut public, mut private) = (0, 0);
-            let mut season: Option<u32> = None;
-            let mut before = None;
-            let mut pages = 0;
-            loop {
-                if (public >= count && private >= count) || pages >= MAX_PAGES {
-                    break;
-                }
-                set(&|d| d.progress = Some(format!("Listing matches… {}", public + private)));
-                let page = api.user_matches(&name, season, before)?;
-                pages += 1;
-                let current = season.or_else(|| page.iter().filter_map(|m| m.season).max()).or(current_season);
-                if page.is_empty() {
-                    // this season is done: go back one
-                    match current {
-                        Some(s) if s > 1 => {
-                            season = Some(s - 1);
-                            before = None;
-                            continue;
-                        }
-                        _ => break,
-                    }
-                }
-                season = current;
-                before = page.iter().map(|m| m.id).min();
-                let full = page.len() >= 100;
-                for m in page {
-                    if stats::is_public(m.match_type, include_casual) && public < count {
-                        public += 1;
-                        summaries.push(m);
-                    } else if m.match_type == model::PRIVATE && private < count {
-                        private += 1;
-                        summaries.push(m);
-                    }
-                }
-                if !full {
-                    // short page = last of this season
-                    match season {
-                        Some(s) if s > 1 => {
-                            season = Some(s - 1);
-                            before = None;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-
-            // Cached matches first, so whatever is already on disk shows straight away.
-            let total = summaries.len();
-            let mut seen = HashSet::new();
-            let mut loaded = vec![];
-            let mut missing = vec![];
-            for s in &summaries {
-                if !seen.insert(s.id) {
-                    continue;
-                }
-                match api.cached_match(s.id) {
-                    Some(m) => loaded.push(MyMatch::new(m, &uuid)),
-                    None => missing.push(s.id),
-                }
-            }
-            loaded.sort_by(|a, b| b.m.id.cmp(&a.m.id));
-            let first = std::mem::take(&mut loaded);
-            let n = first.len();
+            // Listing a long history costs one request per 100 matches: ask first when it's a lot.
             {
-                let mut d = data.lock().unwrap();
-                d.matches = first;
-                d.progress = Some(format!("Loading matches… {n}/{total}"));
-            }
-            wake();
-            for (i, id) in missing.iter().enumerate() {
-                let m = api.match_detail(*id)?;
-                loaded.push(MyMatch::new(m, &uuid));
-                if loaded.len() >= 10 || i + 1 == missing.len() {
-                    let mut d = data.lock().unwrap();
-                    d.matches.append(&mut loaded);
-                    d.matches.sort_by(|a, b| b.m.id.cmp(&a.m.id));
-                    d.progress = Some(format!("Loading matches… {}/{total}", d.matches.len()));
-                    drop(d);
-                    wake();
+                let st = &profile.statistics;
+                let played = |b: &crate::model::StatBlock| {
+                    (b.played.ranked.unwrap_or(0) + if args.include_casual { b.played.casual.unwrap_or(0) } else { 0 }) as usize
+                };
+                let season_days = args.season_start.map(|s| ((crate::fmt::now() - s) / 86400).max(1) as f64).unwrap_or(60.0);
+                let est = match args.period {
+                    crate::config::Period::Lifetime => played(&st.total),
+                    crate::config::Period::Season => played(&st.season),
+                    crate::config::Period::Days(d) => {
+                        ((played(&st.season) as f64 * d as f64 / season_days).ceil() as usize).min(played(&st.total).max(played(&st.season)))
+                    }
+                };
+                let listed_already = if cache.complete_since <= args.since && !cache.summaries.is_empty() {
+                    cache.summaries.iter().filter(|m| in_period(m)).count()
+                } else {
+                    0
+                };
+                let seasons = if args.period == crate::config::Period::Lifetime && cache.complete_since > 0 {
+                    args.current_season.unwrap_or(12) as usize
+                } else {
+                    1
+                };
+                let pages_est = est.saturating_sub(listed_already).div_ceil(100) + seasons;
+                if pages_est > ASK_LISTING_ABOVE {
+                    let saved = cache.summaries.iter().filter(|m| in_period(m) && api.cached_match_exists(m.id)).count();
+                    let to_download = est.saturating_sub(saved);
+                    match ask(Confirm { listing: Some(pages_est), to_download, saved }) {
+                        Decision::Cancel => {
+                            ctl.cancel.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Decision::Download(_) => approved = Some(to_download),
+                    }
                 }
+            }
+            let mut pages = 0;
+            let progress = |n: usize| set(&|d| d.progress = Some(format!("Listing matches… {n}")));
+            let known: HashSet<u64> = cache.summaries.iter().map(|m| m.id).collect();
+            let since = args.since;
+            // How far back a list is complete after a walk that ended like this.
+            let complete = |end: End, listed: &[Match], fallback: i64| match end {
+                End::RanOut => 0,
+                End::Stopped => fallback,
+                End::Cut => listed.iter().map(|m| m.date).min().unwrap_or(i64::MAX),
+            };
+            // newest first, until a saved match or the start of the period
+            let hit_known = std::cell::Cell::new(false);
+            let (new, end) = walk(
+                &api,
+                &args.name,
+                None,
+                None,
+                args.current_season,
+                &mut pages,
+                &ctl,
+                &|m| {
+                    if known.contains(&m.id) {
+                        hit_known.set(true);
+                        return true;
+                    }
+                    m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s))
+                },
+                &progress,
+            )?;
+            if !hit_known.get() {
+                // didn't join up with the saved list, so only the new part is known complete
+                cache.complete_since = complete(end, &new, since);
+            }
+            let mut summaries = new;
+            summaries.extend(std::mem::take(&mut cache.summaries));
+            // older than the saved list, if the period reaches further back
+            if cache.complete_since > since
+                && let Some(oldest) = summaries.iter().min_by_key(|m| m.id).cloned()
+            {
+                let base = summaries.len();
+                let (older, end) = walk(
+                    &api,
+                    &args.name,
+                    oldest.season,
+                    Some(oldest.id),
+                    args.current_season,
+                    &mut pages,
+                    &ctl,
+                    &|m| m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s)),
+                    &|n| progress(base + n),
+                )?;
+                cache.complete_since = complete(end, &older, since).min(cache.complete_since);
+                summaries.extend(older);
+            }
+            summaries.sort_by(|a, b| b.id.cmp(&a.id));
+            summaries.dedup_by_key(|m| m.id);
+            cache.summaries = summaries;
+            cache.save(dir, &args.name);
+            if !profile.nickname.eq_ignore_ascii_case(&args.name) {
+                cache.save(dir, &profile.nickname);
             }
             Ok(())
         })();
         baseline.busy.fetch_sub(1, Ordering::Relaxed);
-        set(&|d| {
-            d.progress = None;
-            d.done = true;
-            if let Err(e) = &result {
-                d.error = Some(e.clone());
+        if let Err(e) = listed {
+            return finish(Some(e), None);
+        }
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return finish(None, Some("Cancelled. Showing saved matches only.".into()));
+        }
+
+        // 3. Matches in the period that aren't saved yet.
+        let uuid = cache.profile.as_ref().unwrap().uuid.clone();
+        let have: HashSet<u64> = data.lock().unwrap().matches.iter().map(|m| m.m.id).collect();
+        let mut missing = vec![];
+        let mut newly_cached = vec![];
+        for s in cache.summaries.iter().filter(|m| in_period(m)) {
+            if have.contains(&s.id) {
+                continue;
             }
-        });
+            match api.cached_match(s.id) {
+                Some(m) => newly_cached.push(MyMatch::new(m, &uuid)),
+                None => missing.push(s.id),
+            }
+        }
+        {
+            let mut d = data.lock().unwrap();
+            d.matches.append(&mut newly_cached);
+            d.matches.sort_by(|a, b| b.m.id.cmp(&a.m.id));
+        }
+        if missing.is_empty() {
+            return finish(None, None);
+        }
+        let saved = data.lock().unwrap().matches.len();
+        let mut take = missing.len();
+        // Ask, unless it's a handful, or about what was agreed to before listing.
+        let agreed = approved.is_some_and(|a| missing.len() <= a + a / 10 + 10);
+        if missing.len() > ASK_ABOVE && !agreed {
+            match ask(Confirm { listing: None, to_download: missing.len(), saved }) {
+                Decision::Cancel => {
+                    return finish(None, Some(format!("Not downloaded: {} matches. Showing the {saved} saved ones.", missing.len())));
+                }
+                Decision::Download(n) => take = n.min(missing.len()),
+            }
+        }
+
+        // 4. Download, newest first, waiting out the API limit when it's hit.
+        baseline.busy.fetch_add(1, Ordering::Relaxed);
+        let total = take;
+        let mut loaded = vec![];
+        let mut failed = 0;
+        let mut cancelled = false;
+        for (i, id) in missing.iter().take(take).enumerate() {
+            let mut tries = 0;
+            loop {
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                if let Some(b) = api.budget()
+                    && b.remaining == 0
+                {
+                    set(&|d| d.waiting_until = Some(b.resets_at));
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                set(&|d| {
+                    d.waiting_until = None;
+                    d.progress = Some(format!("Downloading matches… {i}/{total}"));
+                });
+                match api.match_detail(*id) {
+                    Ok(m) => {
+                        loaded.push(MyMatch::new(m, &uuid));
+                        break;
+                    }
+                    Err(_) if api.budget().is_some_and(|b| b.remaining == 0) => continue,
+                    Err(_) => {
+                        tries += 1;
+                        if tries >= 2 {
+                            failed += 1;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+            if cancelled {
+                break;
+            }
+            if loaded.len() >= 10 || i + 1 == total {
+                let mut d = data.lock().unwrap();
+                d.matches.append(&mut loaded);
+                d.matches.sort_by(|a, b| b.m.id.cmp(&a.m.id));
+                drop(d);
+                wake();
+            }
+        }
+        {
+            let mut d = data.lock().unwrap();
+            d.matches.append(&mut loaded);
+            d.matches.sort_by(|a, b| b.m.id.cmp(&a.m.id));
+        }
+        baseline.busy.fetch_sub(1, Ordering::Relaxed);
+        let left = missing.len() - take;
+        let notice = if cancelled {
+            Some("Download cancelled. Showing what was downloaded so far.".to_string())
+        } else if left > 0 {
+            Some(format!("{left} older matches weren't downloaded. Refresh to get them."))
+        } else if failed > 0 {
+            Some(format!("{failed} matches couldn't be downloaded."))
+        } else {
+            None
+        };
+        finish(None, notice);
     });
-    out
+    handle
 }
 
 /// A one-off request on a worker thread.

@@ -47,7 +47,7 @@ impl Shots {
             return Some(step);
         }
         self.frames += 1;
-        if self.frames == 8 {
+        if self.frames == 40 {
             *self.pending.lock().unwrap() = Some(false);
             let path = self.dir.join(format!("{}-{}-{}.png", self.i, step.0, step.1));
             let flag = self.pending.clone();

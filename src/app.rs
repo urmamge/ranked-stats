@@ -6,9 +6,9 @@ use eframe::egui::{self, Color32, RichText, Sense, Ui, vec2};
 use crate::api::{Api, Res};
 use crate::baseline::Baseline;
 use crate::charts;
-use crate::config::{Settings, TierChoice};
+use crate::config::{Period, Settings, TierChoice};
 use crate::fmt;
-use crate::loader::{self, PlayerData, Shared};
+use crate::loader::{self, Decision, PlayerData, PlayerHandle, Shared};
 use crate::model::{self, Leaderboard, Live, RecordEntry, WeeklyRace};
 use crate::splits::SplitKind;
 use crate::stats::{self, BASTION_TYPES, Cat, Comparison, HeadToHead, MyMatch, OW_TYPES, Outcome, Rules, Run, Tier};
@@ -67,7 +67,7 @@ struct AnalysisKey {
     mode: Mode,
     rules: Rules,
     tier: Option<Tier>,
-    count: usize,
+    period: Period,
     casual: bool,
 }
 
@@ -88,7 +88,13 @@ pub struct App {
     settings: Settings,
     draft: Option<Settings>,
     search: String,
-    player: Option<Shared<PlayerData>>,
+    player: Option<PlayerHandle>,
+    /// Days typed into the custom period box.
+    custom_days: u32,
+    season_retry: Option<std::time::Instant>,
+    /// Previous season's leaderboard: its end is when the current season started (the API's
+    /// own `startsAt` for the current season moves forward every day).
+    season_prev: Option<(u32, Fetch<Leaderboard>)>,
     page: Page,
     mode: Mode,
     season: Option<Fetch<Leaderboard>>,
@@ -131,6 +137,9 @@ impl App {
             baseline,
             search: String::new(),
             player: None,
+            custom_days: 14,
+            season_retry: None,
+            season_prev: None,
             page: Page::Overview,
             mode: Mode::Public,
             season: Some(season),
@@ -149,6 +158,15 @@ impl App {
             #[cfg(debug_assertions)]
             shots: crate::selftest::Shots::from_env(),
         };
+        // screenshot runs can pick a period without saving it
+        #[cfg(debug_assertions)]
+        if let Ok(p) = std::env::var("RS_PERIOD") {
+            app.settings.period = match p.as_str() {
+                "lifetime" => Period::Lifetime,
+                "season" => Period::Season,
+                d => Period::Days(d.parse().unwrap_or(30)),
+            };
+        }
         if !app.settings.default_player.trim().is_empty() {
             app.open_player = Some(app.settings.default_player.clone());
         }
@@ -163,13 +181,22 @@ impl App {
         self.search = name.clone();
         self.selected_match = None;
         self.analysis = None;
+        if let Some(old) = &self.player {
+            old.ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        let season = self.current_season();
         self.player = Some(loader::load_player(
             self.api.clone(),
             self.baseline.clone(),
-            name,
-            self.settings.match_count,
-            self.settings.include_casual,
-            self.current_season().map(|s| s.0),
+            loader::LoadArgs {
+                name,
+                since: self.settings.period.since(season.map(|s| s.1)),
+                period: self.settings.period,
+                season_start: season.map(|s| s.1),
+                include_casual: self.settings.include_casual,
+                current_season: season.map(|s| s.0),
+                players_dir: crate::config::cache_dir().join("players"),
+            },
             waker(ctx),
         ));
         if matches!(self.page, Page::Leaderboard | Page::Race | Page::Live) {
@@ -178,11 +205,33 @@ impl App {
     }
 
     /// (current season number, its start) once known.
+    /// (current season, when it started).
     fn current_season(&self) -> Option<(u32, i64)> {
-        let s = self.season.as_ref()?.lock().unwrap();
-        match s.as_ref()? {
-            Ok(lb) => lb.season.as_ref().map(|s| (s.number, s.starts_at)),
-            Err(_) => None,
+        let fetched = self.season.as_ref().and_then(|f| match f.lock().unwrap().as_ref() {
+            Some(Ok(lb)) => lb.season.as_ref().map(|s| s.number),
+            _ => None,
+        });
+        match (fetched, self.settings.season_started) {
+            (Some(n), Some((k, start))) if n == k => Some((n, start)),
+            // start not looked up yet: seasons run about 3-4 months
+            (Some(n), _) => Some((n, fmt::now() - 75 * 86400)),
+            (None, known) => known,
+        }
+    }
+
+    /// Oldest match date the player pages use.
+    fn since(&self) -> i64 {
+        self.settings.period.since(self.current_season().map(|s| s.1))
+    }
+
+    /// The season "This season" means, if that's the period.
+    fn season_only(&self) -> Option<u32> {
+        (self.settings.period == Period::Season).then(|| self.current_season().map(|s| s.0)).flatten()
+    }
+
+    fn reload_player(&mut self) {
+        if let Some(p) = &self.player {
+            self.open_player = Some(p.data.lock().unwrap().name.clone());
         }
     }
 
@@ -215,13 +264,15 @@ impl App {
     }
 
     fn mode_matches<'a>(&self, d: &'a PlayerData) -> Vec<&'a MyMatch> {
+        let since = self.since();
+        let season_only = self.season_only();
         d.matches
             .iter()
             .filter(|m| match self.mode {
                 Mode::Public => stats::is_public(m.m.match_type, self.settings.include_casual),
                 Mode::Private => m.m.match_type == model::PRIVATE,
             })
-            .take(self.settings.match_count)
+            .filter(|m| m.m.date >= since && season_only.is_none_or(|s| m.m.season == Some(s)))
             .collect()
     }
 
@@ -236,7 +287,7 @@ impl App {
             mode: self.mode,
             rules: self.rules(),
             tier: self.tier_for(d),
-            count: self.settings.match_count,
+            period: self.settings.period,
             casual: self.settings.include_casual,
         };
         if self.analysis.as_ref().is_some_and(|a| a.key == key) {
@@ -390,17 +441,172 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.page(ui));
             });
         self.settings_window(&ctx);
+        self.confirm_dialog(&ctx);
+        self.keep_season(&ctx);
     }
 }
 
 impl App {
+    /// Remembers the current season (for when the API can't be reached) and retries the
+    /// lookup when it failed.
+    fn keep_season(&mut self, ctx: &egui::Context) {
+        let state = self.season.as_ref().map(|f| match f.lock().unwrap().as_ref() {
+            None => None,
+            Some(Ok(lb)) => Some(lb.season.as_ref().map(|s| (s.number, s.starts_at))),
+            Some(Err(_)) => Some(None),
+        });
+        match state {
+            Some(Some(Some((n, _)))) => {
+                if self.settings.season_started.is_some_and(|k| k.0 == n) {
+                    return;
+                }
+                if n <= 1 {
+                    return;
+                }
+                if self.season_prev.as_ref().is_none_or(|(s, _)| *s != n) {
+                    let a = self.api.clone();
+                    self.season_prev = Some((n, loader::fetch(move || a.leaderboard(Some(n - 1)), waker(ctx))));
+                }
+                let (end, failed) = match self.season_prev.as_ref().map(|(_, f)| f.lock().unwrap().as_ref().map(|r| r.as_ref().ok().and_then(|lb| lb.season.as_ref().map(|s| s.ends_at)))) {
+                    Some(Some(Some(e))) => (Some(e), false),
+                    Some(Some(None)) => (None, true),
+                    _ => (None, false),
+                };
+                if failed {
+                    // e.g. hit the API limit: try again in a minute
+                    let now = std::time::Instant::now();
+                    match self.season_retry {
+                        None => self.season_retry = Some(now + std::time::Duration::from_secs(60)),
+                        Some(t) if now >= t => {
+                            self.season_retry = None;
+                            self.season_prev = None;
+                        }
+                        Some(_) => ctx.request_repaint_after(std::time::Duration::from_secs(5)),
+                    }
+                }
+                if let Some(start) = end {
+                    self.settings.season_started = Some((n, start));
+                    self.settings.save();
+                    self.analysis = None;
+                }
+            }
+            Some(Some(None)) => {
+                let now = std::time::Instant::now();
+                match self.season_retry {
+                    None => self.season_retry = Some(now + std::time::Duration::from_secs(60)),
+                    Some(t) if now >= t => {
+                        self.season_retry = None;
+                        let a = self.api.clone();
+                        self.season = Some(loader::fetch(move || a.leaderboard(None), waker(ctx)));
+                    }
+                    Some(_) => ctx.request_repaint_after(std::time::Duration::from_secs(5)),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Asks before downloading a lot of matches for a player.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.player.clone() else { return };
+        let (confirm, name) = {
+            let d = p.data.lock().unwrap();
+            (d.confirm.clone(), d.profile.as_ref().map(|p| p.nickname.clone()).unwrap_or_else(|| d.name.clone()))
+        };
+        let Some(c) = confirm else { return };
+        let budget = self.api.budget();
+        let left = budget.map(|b| b.remaining as usize).unwrap_or(500);
+        let resets = budget.map(|b| b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs());
+        let mut decision = None;
+        let resp = egui::Modal::new(egui::Id::unique("confirm-download")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(format!("Download {name}'s matches?")).font(theme::bold(18.0)));
+            ui.add_space(6.0);
+            let period = self.settings.period.label().to_lowercase();
+            let total = match c.listing {
+                Some(pages) => {
+                    ui.label(format!(
+                        "First the app lists {name}'s matches for {period}: about {pages} requests (100 matches per request, one more per season)."
+                    ));
+                    ui.label(format!(
+                        "Then it downloads the ones that aren't saved yet: about {} more requests{}. That's from their ranked{} games; private rooms can't be counted beforehand, so if there are a lot of those you'll be asked again.",
+                        c.to_download,
+                        if c.saved > 0 { format!(" ({} are already saved)", c.saved) } else { String::new() },
+                        if self.settings.include_casual { " and casual" } else { "" },
+                    ));
+                    pages + c.to_download
+                }
+                None => {
+                    ui.label(format!(
+                        "{} has {} matches in {} that aren't saved yet{}. Downloading them uses {} requests.",
+                        name,
+                        c.to_download,
+                        period,
+                        if c.saved > 0 { format!(" ({} more are already saved)", c.saved) } else { String::new() },
+                        c.to_download
+                    ));
+                    c.to_download
+                }
+            };
+            ui.add_space(4.0);
+            let reset_txt = resets.map(|s| format!(", resets in {}:{:02}", s / 60, s % 60)).unwrap_or_default();
+            ui.label(RichText::new(format!("You have {left} of 500 requests left{reset_txt}.")).font(theme::bold(14.0)));
+            if total > left {
+                let waits = (total - left).div_ceil(500);
+                ui.label(
+                    RichText::new(format!(
+                        "That's more than you have left: downloading all of them waits for the limit to reset {} time{} (about {} min).",
+                        waits,
+                        if waits > 1 { "s" } else { "" },
+                        waits * 10
+                    ))
+                    .color(theme::WARN),
+                );
+            }
+            ui.label(RichText::new("While it downloads, collecting comparison data pauses. You can cancel at any time from the bottom bar.").size(12.5).color(theme::DIM));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let go = if c.listing.is_some() { format!("Continue (about {total} requests)") } else { format!("Download all {}", c.to_download) };
+                if ui.button(RichText::new(go).font(theme::bold(14.0))).clicked() {
+                    decision = Some(Decision::Download(c.to_download));
+                }
+                if c.listing.is_none() && c.to_download > left && left > 0 && ui.button(format!("Only the newest {left}")).on_hover_text("What fits in the requests you have left").clicked() {
+                    decision = Some(Decision::Download(left));
+                }
+                if ui.button("Cancel").on_hover_text("Show only what's already saved").clicked() {
+                    decision = Some(Decision::Cancel);
+                }
+            });
+        });
+        if resp.should_close() && decision.is_none() {
+            decision = Some(Decision::Cancel);
+        }
+        if let Some(dec) = decision {
+            *p.ctl.decision.lock().unwrap() = Some(dec);
+        }
+    }
+
     #[cfg(debug_assertions)]
     fn selftest_step(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.shots.take() else { return };
         let fetched = |f: Option<bool>| f.unwrap_or(false);
         let want_base: usize = std::env::var("RS_WAIT_BASELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let base_ok = self.compare_season().is_some_and(|s| self.baseline.get(s).matches >= want_base);
-        let ready = base_ok && self.player.as_ref().is_none_or(|p| p.lock().unwrap().done)
+        // "player=NAME" steps open that player and are ready once it's loaded or asking to download
+        if let Some((page, _)) = s.steps.get(s.i)
+            && let Some(name) = page.strip_prefix("player=")
+            && !self.player.as_ref().is_some_and(|p| p.data.lock().unwrap().name.eq_ignore_ascii_case(name))
+        {
+            self.open_player = Some(name.to_string());
+            self.shots = Some(s);
+            ctx.request_repaint();
+            return;
+        }
+        let ready = base_ok
+            && self.player.as_ref().is_none_or(|p| {
+                let d = p.data.lock().unwrap();
+                d.done || d.confirm.is_some()
+            })
             && match self.page {
                 Page::Leaderboard => fetched(self.lb.as_ref().map(|l| l.2.lock().unwrap().is_some())),
                 Page::Race => fetched(self.race.as_ref().map(|l| l.1.lock().unwrap().is_some())),
@@ -432,7 +638,7 @@ impl App {
                 if page == "match" && self.selected_match.is_none()
                     && let Some(p) = &self.player
                 {
-                    let d = p.lock().unwrap();
+                    let d = p.data.lock().unwrap();
                     let want = if self.mode == Mode::Private { model::PRIVATE } else { model::RANKED };
                     self.selected_match = d.matches.iter().find(|m| m.m.match_type == want && m.opp.is_some() || m.m.match_type == want && m.m.completion_for(&d.profile.as_ref().unwrap().uuid).is_some()).map(|m| m.m.id);
                 }
@@ -462,7 +668,7 @@ impl App {
                 self.open_player = Some(self.search.clone());
             }
             if let Some(p) = &self.player {
-                let d = p.lock().unwrap();
+                let d = p.data.lock().unwrap();
                 if let Some(pr) = &d.profile {
                     ui.add_space(12.0);
                     ui.label(RichText::new(&pr.nickname).font(theme::bold(16.0)));
@@ -485,23 +691,71 @@ impl App {
                     self.draft = Some(self.settings.clone());
                 }
                 if let Some(p) = &self.player
-                    && p.lock().unwrap().done
+                    && p.data.lock().unwrap().done
                     && ui.button("Refresh").on_hover_text("Fetch new matches").clicked()
                 {
-                    let name = p.lock().unwrap().name.clone();
-                    self.open_player = Some(name);
+                    self.reload_player();
                 }
+                self.period_picker(ui);
             });
         });
+    }
+
+    /// Period for every player page, next to Refresh and Settings (right-to-left layout).
+    fn period_picker(&mut self, ui: &mut Ui) {
+        let before = self.settings.period;
+        let mut p = before;
+        let custom = matches!(p, Period::Days(d) if d != 30 && d != 90);
+        if custom {
+            let r = ui.add(egui::DragValue::new(&mut self.custom_days).range(1..=3650).suffix(" days"));
+            if (r.lost_focus() || r.drag_stopped()) && self.custom_days != match p { Period::Days(d) => d, _ => 0 } {
+                p = Period::Days(self.custom_days);
+            }
+        }
+        egui::ComboBox::from_id_salt("period")
+            .selected_text(if custom { "Custom".to_string() } else { p.label() })
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for opt in [Period::Lifetime, Period::Days(90), Period::Days(30), Period::Season] {
+                    ui.selectable_value(&mut p, opt, opt.label());
+                }
+                if ui.selectable_label(custom, "Custom…").clicked() && !custom {
+                    if self.custom_days == 30 || self.custom_days == 90 {
+                        self.custom_days = 14;
+                    }
+                    p = Period::Days(self.custom_days);
+                }
+            })
+            .response
+            .on_hover_text("Which of the player's matches every page uses");
+        ui.label(RichText::new("Period").color(theme::DIM));
+        if p != before {
+            self.settings.period = p;
+            self.settings.save();
+            self.analysis = None;
+            self.reload_player();
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if let Some(p) = &self.player {
-                let d = p.lock().unwrap();
-                if let Some(pr) = &d.progress {
+                let d = p.data.lock().unwrap();
+                let busy = !d.done && d.confirm.is_none();
+                if let Some(until) = d.waiting_until {
+                    let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    ui.spinner();
+                    ui.label(RichText::new(format!("API limit reached: carrying on in {}:{:02}", secs / 60, secs % 60)).color(theme::WARN));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                } else if let Some(pr) = &d.progress {
                     ui.spinner();
                     ui.label(RichText::new(pr).color(theme::DIM));
+                }
+                if busy && ui.small_button("Cancel").on_hover_text("Stop downloading; the comparison data carries on").clicked() {
+                    p.ctl.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(n) = &d.notice {
+                    ui.label(RichText::new(n).color(theme::WARN));
                 }
                 if let Some(e) = &d.error {
                     ui.label(RichText::new(e).color(theme::BAD));
@@ -551,7 +805,7 @@ impl App {
             Page::Live => return self.live_page(ui),
             _ => {}
         }
-        let Some(p) = self.player.clone() else {
+        let Some(p) = self.player.as_ref().map(|p| p.data.clone()) else {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Search for a player to see their stats").size(18.0).color(theme::DIM));
@@ -638,7 +892,7 @@ impl App {
                             ("Elo", opt(pr.elo, |e| e.to_string()), ""),
                             ("Rank", opt(pr.rank, |r| format!("#{r}")), ""),
                             ("Peak Elo", opt(pr.season_result.highest, |e| e.to_string()), ""),
-                            ("Percentile", opt(pr.season_result.last.percentile, |p| format!("{p:.1}")), "As reported by MCSR Ranked"),
+                            ("Top", opt(pr.season_result.last.percentile, |p| format!("{p:.1}%")), "Share of ranked players at or above your Elo, as reported by MCSR Ranked"),
                             ("W / L / D", format!("{wins} / {losses} / {draws}"), ""),
                             ("Win rate", if wins + losses > 0 { fmt::pct1(wins as f64 / (wins + losses) as f64) } else { "–".into() }, "Wins out of wins + losses"),
                             ("Forfeit / loss", if losses > 0 { fmt::pct1(ffl) } else { "–".into() }, "Forfeits per loss"),
@@ -682,11 +936,12 @@ impl App {
                     .filter_map(|m| m.m.completion_for(uuid))
                     .collect();
                 let deaths: u32 = ms.iter().map(|m| m.deaths()).sum();
+                let death_resets: u32 = ms.iter().map(|m| m.death_resets()).sum();
                 let with_death = ms.iter().filter(|m| m.deaths() > 0).count();
                 let resets = ms.iter().filter(|m| m.mine.iter().any(|s| s.attempt > 0)).count();
                 let playtime: u64 = ms.iter().map(|m| crate::splits::player_end_ms(&m.m, uuid)).sum();
                 let avg = |v: &[u64]| (!v.is_empty()).then(|| v.iter().sum::<u64>() / v.len() as u64);
-                heading(ui, &format!("Private rooms (last {n})"));
+                heading(ui, &format!("Private rooms · {}", self.settings.period.label()));
                 card(ui, |ui| {
                     stat_grid(
                         ui,
@@ -696,10 +951,11 @@ impl App {
                             ("Finished", format!("{} ({})", finishes.len(), if n > 0 { fmt::pct(finishes.len() as f64 / n as f64) } else { "–".into() }), ""),
                             ("Best time", opt(finishes.iter().min().copied(), fmt::time), ""),
                             ("Avg finish", opt(avg(&finishes), fmt::time), "Every finished run"),
-                            ("Avg finish, no deaths", opt(avg(&clean), fmt::time), "Finished runs with no death or reset"),
+                            ("Avg finish, no deaths", opt(avg(&clean), fmt::time), "Finished runs with no real death or seed reset (death resets are fine)"),
                             ("Deaths / match", if n > 0 { format!("{:.2}", deaths as f64 / n as f64) } else { "–".into() }, ""),
                             ("Matches with a death", if n > 0 { format!("{with_death} ({})", fmt::pct(with_death as f64 / n as f64)) } else { "–".into() }, ""),
-                            ("Matches with a reset", resets.to_string(), ""),
+                            ("Matches with a reset", resets.to_string(), "Seed resets"),
+                            ("Death resets / match", if n > 0 { format!("{:.2}", death_resets as f64 / n as f64) } else { "–".into() }, "Dying on purpose after setting your spawn; not counted as deaths"),
                             ("Playtime", format!("{:.1} h", playtime as f64 / 3_600_000.0), "Time spent in these matches"),
                             ("Last played", opt(ms.first().map(|m| m.m.date), fmt::ago), ""),
                         ],
@@ -709,10 +965,10 @@ impl App {
         }
         ui.add_space(12.0);
         if let Some(a) = &self.analysis {
-            heading(ui, &format!("From your last {} {}", a.n, if self.mode == Mode::Public { "public matches" } else { "private rooms" }));
+            heading(ui, &format!("From {} {} · {}", a.n, if self.mode == Mode::Public { "public matches" } else { "private rooms" }, self.settings.period.label()));
             card(ui, |ui| {
                 let mut items = vec![
-                    ("Choke rate", fmt::pct1(a.misc.choke_rate), "Matches with a death or a reset"),
+                    ("Choke rate", fmt::pct1(a.misc.choke_rate), "Matches with a real death or a seed reset (death resets don't count)"),
                 ];
                 if self.mode == Mode::Public {
                     items.push(("Resilience", fmt::pct1(a.misc.resilience), "Of matches with a death or reset, how many you still won"));
@@ -838,7 +1094,7 @@ impl App {
     fn matches_page(&mut self, ui: &mut Ui, d: &PlayerData) {
         let uuid = d.profile.as_ref().unwrap().uuid.clone();
         let ms = self.mode_matches(d);
-        heading(ui, &format!("Matches ({})", ms.len()));
+        heading(ui, &format!("Matches ({}) · {}", ms.len(), self.settings.period.label()));
         if ms.is_empty() {
             ui.label(RichText::new("No matches here yet.").color(theme::DIM));
             return;
@@ -846,8 +1102,19 @@ impl App {
         if let Some(id) = self.selected_match
             && let Some(m) = ms.iter().find(|m| m.m.id == id)
         {
-            card(ui, |ui| self.match_detail(ui, m, &d.name, &uuid));
-            ui.add_space(10.0);
+            let ctx = ui.ctx().clone();
+            let width = (ctx.content_rect().width() - 120.0).clamp(400.0, 1100.0);
+            let height = ctx.content_rect().height() - 120.0;
+            let name = d.profile.as_ref().map(|p| p.nickname.clone()).unwrap_or_else(|| d.name.clone());
+            let resp = egui::Modal::new(egui::Id::unique("match-detail"))
+                .frame(egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(egui::Margin::same(18)))
+                .show(&ctx, |ui| {
+                    ui.set_width(width);
+                    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| self.match_detail(ui, m, &name, &uuid));
+                });
+            if resp.should_close() {
+                self.selected_match = None;
+            }
         }
         card(ui, |ui| {
             egui::Grid::new("matches").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -883,7 +1150,11 @@ impl App {
                         None => ui.label(""),
                     };
                     let deaths = m.deaths();
-                    ui.label(if deaths > 0 { RichText::new(deaths.to_string()).color(theme::BAD) } else { RichText::new("0").color(theme::DIM) });
+                    let dr = m.death_resets();
+                    let r = ui.label(if deaths > 0 { RichText::new(deaths.to_string()).color(theme::BAD) } else { RichText::new("0").color(theme::DIM) });
+                    if dr > 0 {
+                        r.on_hover_text(format!("+ {dr} death reset{} (not counted)", if dr > 1 { "s" } else { "" }));
+                    }
                     ui.label(
                         RichText::new(format!(
                             "{} / {}",
@@ -906,9 +1177,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Match {}", m.m.id)).font(theme::bold(17.0)));
             ui.label(RichText::new(fmt::date_time(m.m.date)).color(theme::DIM));
-            if ui.small_button("Close").clicked() {
-                self.selected_match = None;
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").on_hover_text("Or click outside / press Esc").clicked() {
+                    self.selected_match = None;
+                }
+            });
         });
         let events = |u: &str| -> Vec<(u64, &str)> {
             m.m.timelines.iter().filter(|t| t.uuid == u).map(|t| (t.time, t.kind.as_str())).collect()
@@ -920,7 +1193,7 @@ impl App {
         }
         ui.add_space(6.0);
         charts::match_lanes(ui, &lanes, crate::splits::match_end_ms(&m.m));
-        ui.label(RichText::new("Faded = didn't finish that split · red dot = death · white line = reset · yellow line = finished").size(12.0).color(theme::DIM));
+        ui.label(RichText::new("Faded = didn't finish that split · red dot = death · hollow dot = death reset (on purpose) · white line = seed reset · yellow line = finished").size(12.0).color(theme::DIM));
         ui.add_space(6.0);
         egui::Grid::new("mdetail").striped(true).spacing([22.0, 4.0]).show(ui, |ui| {
             ui.label(RichText::new("Split").color(theme::DIM));
@@ -944,6 +1217,9 @@ impl App {
                             let mut t = fmt::time(s.duration());
                             if s.deaths > 0 {
                                 t.push_str(&format!(" ({} death{})", s.deaths, if s.deaths > 1 { "s" } else { "" }));
+                            }
+                            if s.death_resets > 0 {
+                                t.push_str(&format!(" ({} death reset{})", s.death_resets, if s.death_resets > 1 { "s" } else { "" }));
                             }
                             if !s.finished {
                                 t.push_str(" (dnf)");
@@ -1296,15 +1572,8 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut draft.default_player).hint_text("Opens when the app starts").desired_width(220.0));
                     ui.end_row();
 
-                    ui.label("Matches to analyse");
-                    egui::ComboBox::from_id_salt("count").selected_text(format!("Last {}", draft.match_count)).show_ui(ui, |ui| {
-                        for n in [50, 100, 300, 1000] {
-                            ui.selectable_value(&mut draft.match_count, n, format!("Last {n}"));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(RichText::new("Per tab. Each new match costs one API request the first time (500 per 10 min), then it's saved.").size(12.0).color(theme::DIM));
+                    ui.label("Period");
+                    ui.label(RichText::new("Pick it in the top bar, next to Refresh.").color(theme::DIM));
                     ui.end_row();
 
                     ui.label("Public tab");
@@ -1358,7 +1627,7 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("");
-                    ui.label(RichText::new("Collected in the background from spare API requests, about 300 matches per 10 minutes. Kept on disk.").size(12.0).color(theme::DIM));
+                    ui.label(RichText::new("Collected in the background from spare API requests, up to about 480 matches per 10 minutes when you're not looking anyone up. Kept on disk.").size(12.0).color(theme::DIM));
                     ui.end_row();
                 });
                 ui.add_space(10.0);
@@ -1372,12 +1641,12 @@ impl App {
                 });
             });
         if save {
-            let reload = draft.match_count != self.settings.match_count || draft.include_casual != self.settings.include_casual;
+            let reload = draft.include_casual != self.settings.include_casual;
             self.settings = draft;
             self.settings.save();
             self.analysis = None;
-            if reload && let Some(p) = &self.player {
-                self.open_player = Some(p.lock().unwrap().name.clone());
+            if reload {
+                self.reload_player();
             }
         } else if open && !cancel {
             self.draft = Some(draft);
@@ -1412,7 +1681,7 @@ fn split_table(ui: &mut Ui, id: &str, rows: &[Row], h2h: bool) {
             mine.on_hover_text(tip.join("\n"));
             ui.label(opt(c.others.mean(), fmt::time_f)).on_hover_text(format!("Median {} from {} runs", opt(c.others.median(), fmt::time_f), c.others.times.len()));
             match c.time_diff() {
-                Some(d) => ui.label(RichText::new(format!("{} {}", fmt::pct_signed(d), if d < 0.0 { "faster" } else { "slower" }).replace("-", "")).color(diff_colour(d, true))),
+                Some(d) => ui.label(RichText::new(format!("{} {}", fmt::pct_signed(d), if d < 0.0 { "faster" } else { "slower" }).replace(['-', '+'], "")).color(diff_colour(d, true))),
                 None => ui.label("–"),
             };
             let p = c.percentile();
@@ -1449,7 +1718,7 @@ fn explain(ui: &mut Ui, mode: Mode, rules: Rules) {
     let mut lines = vec![
         "You / Others: average split time. Hover for the median and how many were left out.".to_string(),
         "Faster than: share of the comparison group's splits slower than your average (50% = median player).".to_string(),
-        "Died in: share of times you entered the split and died at least once in it.".to_string(),
+        "Died in: share of times you entered the split and died at least once in it. Death resets (dying on purpose after setting your spawn) never count as deaths.".to_string(),
     ];
     if rules.exclude_deaths {
         lines.push("Splits with a death are left out of the times (yours and others'), but still counted in the death columns.".into());

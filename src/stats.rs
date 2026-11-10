@@ -25,8 +25,16 @@ pub struct Lite {
     /// Duration in ms.
     pub d: u32,
     pub f: bool,
+    /// Real deaths.
     pub x: u8,
     pub a: u8,
+    /// Death resets (on purpose).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub r: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 impl Run {
@@ -47,6 +55,7 @@ impl Run {
                     f: s.finished,
                     x: s.deaths.min(255) as u8,
                     a: s.attempt.min(255) as u8,
+                    r: s.death_resets.min(255) as u8,
                 })
                 .collect(),
         }
@@ -331,6 +340,10 @@ impl MyMatch {
     pub fn deaths(&self) -> u32 {
         self.mine.iter().map(|s| s.deaths).sum()
     }
+
+    pub fn death_resets(&self) -> u32 {
+        self.mine.iter().map(|s| s.death_resets).sum()
+    }
 }
 
 /// Head to head per split: your first time through a split minus your opponent's.
@@ -450,8 +463,22 @@ mod tests {
     }
 
     #[test]
-    fn deaths_left_out_but_counted() {
+    fn death_resets_are_not_deaths() {
         let m = load(14761471);
+        let run = Run::from_match(&m, ME);
+        let rules = Rules { exclude_deaths: true, drop_outliers: false };
+        let blind = summarise([&run], &Cat::Split(SplitKind::Blind), rules);
+        assert_eq!((blind.entries, blind.died_in, blind.times.len()), (1, 0, 1));
+    }
+
+    #[test]
+    fn deaths_left_out_but_counted() {
+        let mut m = load(14761471);
+        for t in &mut m.timelines {
+            if t.kind == crate::splits::DEATH_RESET_EVENT {
+                t.kind = crate::splits::DEATH_EVENT.into();
+            }
+        }
         let run = Run::from_match(&m, ME);
         let rules = Rules { exclude_deaths: true, drop_outliers: false };
         let blind = summarise([&run], &Cat::Split(SplitKind::Blind), rules);

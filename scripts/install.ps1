@@ -3,7 +3,8 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
-try { cargo build --release; if ($LASTEXITCODE) { throw "build failed" } } finally { Pop-Location }
+# cargo writes progress to stderr, which "Stop" would treat as a failure when it's redirected
+try { $ErrorActionPreference = "Continue"; cargo build --release; if ($LASTEXITCODE) { throw "build failed" } } finally { $ErrorActionPreference = "Stop"; Pop-Location }
 $dest = Join-Path $env:LOCALAPPDATA "Programs\RankedStats"
 New-Item -ItemType Directory -Force $dest | Out-Null
 Get-Process ranked-stats -ErrorAction SilentlyContinue | Stop-Process

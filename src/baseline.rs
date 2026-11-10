@@ -16,8 +16,20 @@ use serde::{Deserialize, Serialize};
 use crate::api::Api;
 use crate::stats::Run;
 
-/// Requests always left for lookups.
+/// Requests left for lookups at the start of a 10-minute window. The reserve shrinks as the
+/// reset gets closer (it'd be wasted otherwise), down to `MIN_RESERVE` in the last minute.
 const RESERVE: u32 = 200;
+const MIN_RESERVE: u32 = 20;
+
+pub fn reserve(secs_to_reset: u64) -> u32 {
+    let scaled = (RESERVE as u64 * secs_to_reset.min(600) / 600) as u32;
+    scaled.max(MIN_RESERVE)
+}
+
+fn too_low(b: &crate::api::Budget) -> bool {
+    let secs = b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs();
+    b.remaining < reserve(secs)
+}
 /// Match ids to skip after each page of 100, so the sample isn't all from one evening.
 const JUMP: u64 = 3000;
 
@@ -65,11 +77,12 @@ impl Baseline {
         }
     }
 
+    // v2: death resets stored apart from real deaths (v1 files lumped them together).
     fn file(&self, season: u32) -> PathBuf {
-        self.dir.join(format!("s{season}.jsonl"))
+        self.dir.join(format!("s{season}.v2.jsonl"))
     }
     fn state_file(&self, season: u32) -> PathBuf {
-        self.dir.join(format!("s{season}.state.json"))
+        self.dir.join(format!("s{season}.v2.state.json"))
     }
 
     pub fn get(&self, season: u32) -> Arc<SeasonData> {
@@ -154,7 +167,7 @@ impl Baseline {
                 continue;
             }
             if let Some(b) = api.budget()
-                && b.remaining < RESERVE
+                && too_low(&b)
             {
                 let secs = b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs();
                 self.set_status(format!(
@@ -188,7 +201,7 @@ impl Baseline {
                 // keep the reserve for lookups while working through the page
                 loop {
                     let busy = self.busy.load(Ordering::Relaxed) > 0;
-                    let low = api.budget().is_some_and(|b| b.remaining < RESERVE);
+                    let low = api.budget().is_some_and(|b| too_low(&b));
                     if !busy && !low {
                         break;
                     }
@@ -230,4 +243,15 @@ fn make_mut(this: &mut Arc<SeasonData>) -> &mut SeasonData {
         });
     }
     Arc::get_mut(this).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reserve_shrinks_towards_the_reset() {
+        assert_eq!(super::reserve(600), 200);
+        assert_eq!(super::reserve(300), 100);
+        assert_eq!(super::reserve(30), 20);
+        assert_eq!(super::reserve(0), 20);
+    }
 }

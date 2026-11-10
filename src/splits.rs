@@ -66,7 +66,11 @@ pub struct Split {
     /// Ended by reaching the next split (or finishing the run), not by a reset, forfeit or the
     /// match ending.
     pub finished: bool,
+    /// Real deaths (mistakes).
     pub deaths: u32,
+    /// Death resets: dying on purpose after setting a spawnpoint (the API's
+    /// `death_spawnpoint`). Part of the route, so never counted as a death.
+    pub death_resets: u32,
 }
 
 impl Split {
@@ -75,10 +79,8 @@ impl Split {
     }
 }
 
-pub const DEATH_EVENTS: [&str; 2] = [
-    "projectelo.timeline.death",
-    "projectelo.timeline.death_spawnpoint",
-];
+pub const DEATH_EVENT: &str = "projectelo.timeline.death";
+pub const DEATH_RESET_EVENT: &str = "projectelo.timeline.death_spawnpoint";
 pub const RESET_EVENT: &str = "projectelo.timeline.reset";
 pub const FORFEIT_EVENT: &str = "projectelo.timeline.forfeit";
 
@@ -138,12 +140,13 @@ pub fn compute_splits(m: &Match, uuid: &str) -> Vec<Split> {
             let end = marks.get(j + 1).map(|m| m.0).unwrap_or(a_end);
             let finished = j + 1 < marks.len()
                 || (last_attempt && completion.is_some() && kind == SplitKind::End);
-            let deaths = events
-                .iter()
-                .filter(|t| DEATH_EVENTS.contains(&t.kind.as_str()) && t.time >= start && t.time < end)
-                .count() as u32;
+            let count = |kind: &str| {
+                events.iter().filter(|t| t.kind == kind && t.time >= start && t.time < end).count() as u32
+            };
+            let deaths = count(DEATH_EVENT);
+            let death_resets = count(DEATH_RESET_EVENT);
             if end > start {
-                out.push(Split { kind, attempt: attempt as u32, start_ms: start, end_ms: end, finished, deaths });
+                out.push(Split { kind, attempt: attempt as u32, start_ms: start, end_ms: end, finished, deaths, death_resets });
             }
         }
     }
@@ -171,8 +174,9 @@ pub mod tests {
         assert!(s.iter().all(|s| s.finished));
         assert_eq!(s[0].end_ms, 182641);
         assert_eq!(s[6].end_ms, 993045);
-        assert_eq!(s[4].deaths, 1);
-        assert_eq!(s[5].deaths, 1);
+        // both deaths are spawnpoint deaths (death resets), not real deaths
+        assert_eq!((s[4].deaths, s[4].death_resets), (0, 1));
+        assert_eq!((s[5].deaths, s[5].death_resets), (0, 1));
         assert_eq!(s[2].deaths, 0);
     }
 
