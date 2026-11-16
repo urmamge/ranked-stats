@@ -51,6 +51,8 @@ pub struct PlayerData {
     pub profile: Option<Profile>,
     /// (season, final Elo), oldest first.
     pub season_elos: Vec<(u32, i32)>,
+    /// (season, highest Elo that season), oldest first.
+    pub season_peaks: Vec<(u32, i32)>,
     /// Newest first, public and private together, within the period.
     pub matches: Vec<MyMatch>,
     pub progress: Option<String>,
@@ -82,6 +84,8 @@ pub type Shared<T> = Arc<Mutex<T>>;
 struct PlayerCache {
     profile: Option<Profile>,
     season_elos: Vec<(u32, i32)>,
+    #[serde(default)]
+    season_peaks: Vec<(u32, i32)>,
     /// Match list entries (no timelines), newest first.
     summaries: Vec<Match>,
     /// The list is complete from this unix time up to the newest entry (0 = whole history).
@@ -226,10 +230,11 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
                 .map(|m| MyMatch::new(m, &uuid))
                 .collect();
             ms.sort_by(|a, b| b.m.id.cmp(&a.m.id));
-            let (p, se) = (p.clone(), cache.season_elos.clone());
+            let (p, se, sp) = (p.clone(), cache.season_elos.clone(), cache.season_peaks.clone());
             let mut d = data.lock().unwrap();
             d.profile = Some(p);
             d.season_elos = se;
+            d.season_peaks = sp;
             d.matches = ms;
             drop(d);
             wake();
@@ -262,9 +267,13 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             cache.profile = Some(profile.clone());
             set(&|d| d.profile = Some(profile.clone()));
             args.names.add(&profile.nickname, &profile.uuid, profile.elo, crate::fmt::now());
-            if let Ok(se) = api.season_elos(&args.name) {
+            if let Ok((se, sp)) = api.season_elos(&args.name) {
                 cache.season_elos = se.clone();
-                set(&|d| d.season_elos = se.clone());
+                cache.season_peaks = sp.clone();
+                set(&|d| {
+                    d.season_elos = se.clone();
+                    d.season_peaks = sp.clone();
+                });
             }
             // Listing a long history costs one request per 100 matches: ask first when it's a lot.
             {

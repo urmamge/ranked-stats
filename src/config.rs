@@ -71,6 +71,20 @@ pub struct Settings {
     /// Last known (current season, when it started: the previous season's end), for when the API
     /// can't be reached.
     pub season_started: Option<(u32, i64)>,
+    /// What the Export page includes (remembered between exports).
+    pub export: crate::export::ExportOptions,
+    /// OBS overlays (STREAM in the sidebar).
+    pub overlays: Vec<crate::overlay::OverlayConfig>,
+    /// The player's own MCSR Ranked private key, for their live match (kept only in this file).
+    pub private_key: String,
+    /// Port of the overlay web server (http://localhost:<port>/overlay/<id>).
+    pub overlay_port: u16,
+    /// Extra Minecraft folders to watch for MCSR Ranked besides the ones found automatically.
+    pub ranked_dirs: Vec<String>,
+    /// Open (in the tray) when Windows starts.
+    pub start_with_windows: bool,
+    /// Closing the window keeps the app running in the tray (so overlays keep working).
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -88,6 +102,13 @@ impl Default for Settings {
             my_tier: None,
             favourites: vec![],
             season_started: None,
+            export: crate::export::ExportOptions::default(),
+            overlays: vec![],
+            private_key: String::new(),
+            overlay_port: 47923,
+            ranked_dirs: vec![],
+            start_with_windows: false,
+            close_to_tray: true,
         }
     }
 }

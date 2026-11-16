@@ -111,6 +111,24 @@ pub fn date_time(unix: i64) -> String {
     format!("{} {h:02}:{mi:02}", date(unix))
 }
 
+/// Unix time of the most recent local midnight.
+pub fn local_midnight(unix: i64) -> i64 {
+    let (_, _, _, h, mi) = local(unix);
+    unix - (h as i64 * 3600 + mi as i64 * 60) - unix.rem_euclid(60)
+}
+
+/// Signed minutes and seconds: -17000 -> "-0:17", 11000 -> "+0:11".
+pub fn delta_ms(ms: i64) -> String {
+    let s = ms.abs() / 1000;
+    format!("{}{}:{:02}", if ms < 0 { "−" } else { "+" }, s / 60, s % 60)
+}
+
+/// "2026-11-16 1432" (local), for file names.
+pub fn stamp(unix: i64) -> String {
+    let (y, m, d, h, mi) = local(unix);
+    format!("{y}-{m:02}-{d:02} {h:02}{mi:02}")
+}
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

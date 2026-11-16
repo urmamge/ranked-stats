@@ -5,16 +5,19 @@ mod app;
 mod baseline;
 mod charts;
 mod config;
+mod export;
 mod fmt;
 mod heads;
 mod loader;
 mod model;
 mod names;
+mod overlay;
 #[cfg(debug_assertions)]
 mod selftest;
 mod splits;
 mod stats;
 mod theme;
+mod tray;
 
 use eframe::egui;
 
@@ -29,9 +32,15 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    // one copy at a time: a second one just brings the first back
+    if tray::already_running(config::Settings::load().overlay_port) {
+        return Ok(());
+    }
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ranked Stats")
+            .with_visible(!tray::started_minimised())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(std::sync::Arc::new(window_icon())),
@@ -39,5 +48,16 @@ fn main() -> eframe::Result {
         persist_window: true,
         ..Default::default()
     };
+    // screenshot runs can pick the window size (RS_WINDOW=800x500)
+    #[cfg(debug_assertions)]
+    if let Some((w, h)) = std::env::var("RS_WINDOW").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    }) {
+        options.viewport = options.viewport.with_inner_size([w, h]).with_min_inner_size([w, h]);
+        options.persist_window = false;
+        // and never the real app's saved window state
+        options.persistence_path = std::env::var_os("RS_SHOT_DIR").map(|d| std::path::PathBuf::from(d).join("eframe"));
+    }
     eframe::run_native("Ranked Stats", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

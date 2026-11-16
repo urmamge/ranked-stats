@@ -16,6 +16,9 @@ use crate::splits::SplitKind;
 use crate::stats::{self, BASTION_TYPES, Cat, Comparison, HeadToHead, MyMatch, OW_TYPES, Outcome, Rules, Run, Tier};
 use crate::theme;
 
+mod export_page;
+mod overlay_page;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Overview,
@@ -26,6 +29,9 @@ enum Page {
     Leaderboard,
     Race,
     Live,
+    Export,
+    /// An OBS overlay, by id.
+    Overlay(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -185,6 +191,14 @@ pub struct App {
     race: Option<(Option<u32>, Fetch<WeeklyRace>)>,
     live: Option<Fetch<Live>>,
     open_player: Option<String>,
+    export: export_page::ExportView,
+    engine: Arc<crate::overlay::engine::Engine>,
+    _tray: Option<tray_icon::TrayIcon>,
+    settings_error: Option<String>,
+    /// Started at login: frames left before hiding to the tray (eframe shows the window after
+    /// its first frame whatever the builder said).
+    hide_in: u8,
+    ov: overlay_page::OverlayView,
     #[cfg(debug_assertions)]
     shots: Option<crate::selftest::Shots>,
 }
@@ -233,7 +247,15 @@ impl App {
             },
             waker(&cc.egui_ctx),
         );
+        let engine = crate::overlay::engine::Engine::start(api.clone(), baseline.clone(), names.clone(), Default::default());
+        crate::overlay::server::start(engine.clone(), settings.overlay_port);
+        let tray = crate::tray::create(&cc.egui_ctx, names.clone());
         let mut app = App {
+            _tray: tray,
+            settings_error: None,
+            hide_in: if crate::tray::started_minimised() { 3 } else { 0 },
+            engine,
+            ov: overlay_page::OverlayView::default(),
             api,
             names,
             heads: Heads::new(crate::config::cache_dir().join("heads2")),
@@ -266,6 +288,7 @@ impl App {
             race: None,
             live: None,
             open_player: None,
+            export: export_page::ExportView::default(),
             draft: None,
             settings,
             #[cfg(debug_assertions)]
@@ -624,6 +647,20 @@ fn type_tag(t: u8) -> (&'static str, Color32) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.hide_in > 0 {
+            self.hide_in -= 1;
+            if self.hide_in == 0 {
+                crate::tray::hide();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // closing keeps it running in the tray (when there is one), so overlays keep going
+        // (screenshot runs close themselves when done, so they really close)
+        if ctx.input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && self._tray.is_some() && std::env::var_os("RS_SHOTS").is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::tray::hide();
+        }
         if let Some(name) = self.open_player.take() {
             self.load_player(&ctx, name);
         }
@@ -641,6 +678,14 @@ impl eframe::App for App {
             *self.baseline.want.lock().unwrap() = Some((s, self.sample_targets()));
         }
         self.remember_my_tier();
+        // the overlay engine follows the settings
+        let ecfg = self.engine_cfg();
+        {
+            let mut cur = self.engine.cfg.lock().unwrap();
+            if *cur != ecfg {
+                *cur = ecfg;
+            }
+        }
 
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
@@ -652,11 +697,12 @@ impl eframe::App for App {
             .resizable(false)
             .exact_size(176.0)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(12)))
-            .show(ui, |ui| self.nav(ui));
+            // scrolls when the window is too short for every page
+            .show(ui, |ui| egui::ScrollArea::vertical().id_salt("nav-scroll").auto_shrink([false, false]).show(ui, |ui| self.nav(ui)));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(18)))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.page(ui));
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| self.page(ui));
             });
         self.settings_window(&ctx);
         self.confirm_dialog(&ctx);
@@ -739,8 +785,10 @@ impl App {
         let left = budget.map(|b| b.remaining as usize).unwrap_or(500);
         let resets = budget.map(|b| b.resets_at.saturating_duration_since(std::time::Instant::now()).as_secs());
         let mut decision = None;
+        let max_h = (ctx.content_rect().height() - 160.0).max(100.0);
         let resp = egui::Modal::new(egui::Id::unique("confirm-download")).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
+            let total = egui::ScrollArea::vertical().id_salt("confirm-scroll").max_height(max_h).show(ui, |ui| {
             ui.label(RichText::new(format!("Download {name}'s matches?")).font(theme::bold(18.0)));
             ui.add_space(6.0);
             let period = self.settings.period.label().to_lowercase();
@@ -785,6 +833,8 @@ impl App {
                 );
             }
             ui.label(RichText::new("While it downloads, collecting comparison data pauses. You can cancel at any time from the bottom bar.").size(12.5).color(theme::DIM));
+            total
+            }).inner;
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let go = if c.listing.is_some() { format!("Continue (about {total} requests)") } else { format!("Download all {}", c.to_download) };
@@ -874,6 +924,7 @@ impl App {
                 Page::Leaderboard => fetched(self.lb.as_ref().map(|l| l.2.lock().unwrap().is_some())),
                 Page::Race => fetched(self.race.as_ref().map(|l| l.1.lock().unwrap().is_some())),
                 Page::Live => fetched(self.live.as_ref().map(|l| l.lock().unwrap().is_some())),
+                Page::Overlay(id) => self.engine.out.lock().unwrap().get(&id).is_some_and(|p| !p.name.is_empty()),
                 _ => true,
             };
         if let Some(log) = std::env::var_os("RS_SHOT_LOG") {
@@ -915,8 +966,20 @@ impl App {
                     "records" => Page::Leaderboard,
                     "race" => Page::Race,
                     "live" => Page::Live,
+                    p if p.starts_with("export") => Page::Export,
+                    p if p.starts_with("overlay") => Page::Overlay(self.settings.overlays.first().map(|o| o.id).unwrap_or(1)),
                     _ => Page::Overview,
                 };
+                if let Some(f) = page.strip_prefix("export-") {
+                    self.settings.export.format = match f {
+                        "pdf" => crate::export::Format::Pdf,
+                        "png" => crate::export::Format::Png,
+                        _ => crate::export::Format::Txt,
+                    };
+                    if std::env::var_os("RS_EXPORT_ALL").is_some() {
+                        export_page::everything(&mut self.settings.export);
+                    }
+                }
                 if page == "records" {
                     self.lb_kind = LbKind::Records;
                 }
@@ -947,6 +1010,8 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        // too narrow for everything on one line: the buttons on the right go on a second one
+        let narrow = ui.available_width() < 1180.0;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Ranked Stats").font(theme::bold(18.0)));
             ui.add_space(16.0);
@@ -983,9 +1048,26 @@ impl App {
                 }
             }
             self.favourites_menu(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !narrow {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_right(ui));
+            }
+        });
+        if narrow {
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_right(ui));
+        }
+    }
+
+    /// Settings, Export, Refresh and the period picker (right to left).
+    fn top_right(&mut self, ui: &mut Ui) {
                 if ui.button("Settings").clicked() {
-                    self.draft = Some(self.settings.clone());
+                    let mut d = self.settings.clone();
+                    d.start_with_windows = crate::tray::autostart_on();
+                    self.settings_error = None;
+                    self.draft = Some(d);
+                }
+                if ui.add(egui::Button::selectable(self.page == Page::Export, "Export")).on_hover_text("Save stats as a PDF, image or text").clicked() {
+                    self.page = if self.page == Page::Export { Page::Overview } else { Page::Export };
                 }
                 if let Some(p) = &self.player
                     && p.data.lock().unwrap().done
@@ -994,8 +1076,6 @@ impl App {
                     self.reload_player();
                 }
                 self.period_picker(ui);
-            });
-        });
     }
 
     /// Favourite players, one click to open.
@@ -1008,6 +1088,8 @@ impl App {
             }
             let mut remove = None;
             let favs = self.settings.favourites.clone();
+            let max_h = (ui.ctx().content_rect().height() - 120.0).max(150.0);
+            egui::ScrollArea::vertical().id_salt("favs-scroll").max_height(max_h).show(ui, |ui| {
             for (i, f) in favs.iter().enumerate() {
                 ui.horizontal(|ui| {
                     self.heads.show(ui, &f.uuid, 22.0);
@@ -1025,6 +1107,7 @@ impl App {
                     }
                 });
             }
+            });
             if let Some(i) = remove {
                 self.settings.favourites.remove(i);
                 self.settings.save();
@@ -1339,6 +1422,16 @@ impl App {
         item(ui, &mut self.page, Page::Leaderboard, "Leaderboards");
         item(ui, &mut self.page, Page::Race, "Weekly race");
         item(ui, &mut self.page, Page::Live, "Live");
+        ui.add_space(14.0);
+        ui.label(RichText::new("STREAM").size(11.0).color(theme::DIM));
+        let overlays: Vec<(u32, String)> = self.settings.overlays.iter().map(|o| (o.id, o.name.clone())).collect();
+        for (id, name) in overlays {
+            item(ui, &mut self.page, Page::Overlay(id), &name);
+        }
+        let add = ui.add_sized([ui.available_width(), 28.0], egui::Button::new(RichText::new("+ Add overlay").color(theme::ACCENT)).fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::BORDER)));
+        if add.on_hover_text("A small OBS browser source showing your splits or stats").clicked() {
+            self.add_overlay();
+        }
     }
 
     fn page(&mut self, ui: &mut Ui) {
@@ -1346,6 +1439,7 @@ impl App {
             Page::Leaderboard => return self.leaderboard_page(ui),
             Page::Race => return self.race_page(ui),
             Page::Live => return self.live_page(ui),
+            Page::Overlay(id) => return self.overlay_page(ui, id),
             _ => {}
         }
         let Some(p) = self.player.as_ref().map(|p| p.data.clone()) else {
@@ -1389,7 +1483,7 @@ impl App {
             }
             ui.label(RichText::new(parts.join(" · ")).color(theme::DIM));
         });
-        if matches!(self.page, Page::Overview | Page::Splits | Page::Types | Page::Graphs) {
+        if matches!(self.page, Page::Overview | Page::Splits | Page::Types | Page::Graphs | Page::Export) {
             ui.add_space(6.0);
             self.compare_bar(ui, &d);
         }
@@ -1402,6 +1496,7 @@ impl App {
             Page::Types => self.types_page(ui),
             Page::Matches => self.matches_page(ui, &d),
             Page::Graphs => self.graphs_page(ui, &d),
+            Page::Export => self.export_page(ui, &d),
             _ => {}
         }
     }
@@ -2475,8 +2570,12 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .default_width(520.0)
+            .max_width((ctx.content_rect().width() - 40.0).max(300.0))
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                // the window never gets taller than the app: the settings scroll, the buttons stay
+                let max_h = (ctx.content_rect().height() - 150.0).max(120.0);
+                egui::ScrollArea::vertical().id_salt("settings-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                     ui.label("Default player");
                     ui.add(egui::TextEdit::singleline(&mut draft.default_player).hint_text("Opens when the app starts").desired_width(220.0));
@@ -2484,6 +2583,52 @@ impl App {
 
                     ui.label("Period");
                     ui.label(RichText::new("Pick it in the top bar, next to Refresh.").color(theme::DIM));
+                    ui.end_row();
+
+                    ui.label("Private key");
+                    ui.vertical(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut draft.private_key).password(true).hint_text("Paste it here").desired_width(260.0));
+                        ui.set_max_width(380.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Lets overlays follow your own matches live, private rooms included. In MCSR Ranked: Profile › Settings › Generate & Copy API Private Key. Only sent to MCSR Ranked; saved in this app's settings file.")
+                                    .size(12.0)
+                                    .color(theme::DIM),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Windows");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut draft.start_with_windows, "Start with Windows (in the system tray)");
+                        ui.checkbox(&mut draft.close_to_tray, "Closing the window keeps it running in the tray");
+                        ui.label(RichText::new("Overlays only work while the app runs. Quit it from the tray icon's menu.").size(12.0).color(theme::DIM));
+                        if let Some(e) = &self.settings_error {
+                            ui.label(RichText::new(e).size(12.0).color(theme::BAD));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Overlay port");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut draft.overlay_port).range(1024..=65535));
+                        ui.label(RichText::new("Restart the app after changing it").size(12.0).color(theme::DIM));
+                    });
+                    ui.end_row();
+
+                    ui.label("MCSR Ranked folders");
+                    ui.vertical(|ui| {
+                        let mut text = draft.ranked_dirs.join("
+");
+                        if ui.add(egui::TextEdit::multiline(&mut text).hint_text("Found automatically. Add a .minecraft folder here if yours isn't.").desired_rows(2).desired_width(320.0)).changed() {
+                            draft.ranked_dirs = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                        }
+                        let found = crate::overlay::instances::find(&draft.ranked_dirs);
+                        let names: Vec<String> = found.iter().map(|d| crate::overlay::instances::name(d)).collect();
+                        ui.label(RichText::new(if names.is_empty() { "None found".to_string() } else { format!("Found: {}", names.join(", ")) }).size(12.0).color(theme::DIM));
+                    });
                     ui.end_row();
 
                     ui.label("Public tab");
@@ -2556,6 +2701,7 @@ impl App {
                     });
                     ui.end_row();
                 });
+                });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Save").font(theme::bold(14.0))).clicked() {
@@ -2567,6 +2713,12 @@ impl App {
                 });
             });
         if save {
+            if draft.start_with_windows != crate::tray::autostart_on()
+                && let Err(e) = crate::tray::set_autostart(draft.start_with_windows)
+            {
+                draft.start_with_windows = !draft.start_with_windows;
+                self.settings_error = Some(format!("Couldn't change starting with Windows: {e}"));
+            }
             let reload = draft.include_casual != self.settings.include_casual;
             self.settings = draft;
             self.settings.save();

@@ -88,7 +88,7 @@ impl Run {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub struct Rules {
     /// Leave out splits with a death in them (the deaths are still counted separately).
     pub exclude_deaths: bool,

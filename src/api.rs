@@ -73,8 +73,17 @@ impl Api {
     }
 
     fn get_value(&self, url: &str) -> Res<serde_json::Value> {
+        self.get_value_key(url, None)
+    }
+
+    /// `key`: the player's own private key (sent as `Private-Key`), for their live match.
+    fn get_value_key(&self, url: &str, key: Option<&str>) -> Res<serde_json::Value> {
         for attempt in 0..3 {
-            let mut resp = match self.agent.get(url).call() {
+            let mut req = self.agent.get(url);
+            if let Some(k) = key {
+                req = req.header("Private-Key", k);
+            }
+            let mut resp = match req.call() {
                 Ok(r) => r,
                 Err(e) => {
                     if attempt < 2 {
@@ -134,21 +143,18 @@ impl Api {
         self.get(&format!("{BASE}/users/{}", enc(name)))
     }
 
-    /// Final Elo of each season the player played, by season number.
-    pub fn season_elos(&self, name: &str) -> Res<Vec<(u32, i32)>> {
+    /// Final Elo and highest Elo of each season the player played, by season number.
+    pub fn season_elos(&self, name: &str) -> Res<(Vec<(u32, i32)>, Vec<(u32, i32)>)> {
         let v = self.get_value(&format!("{BASE}/users/{}/seasons", enc(name)))?;
-        let mut out: Vec<(u32, i32)> = v["seasonResults"]
-            .as_object()
-            .map(|o| {
-                o.iter()
-                    .filter_map(|(k, r)| {
-                        Some((k.parse().ok()?, r["last"]["eloRate"].as_i64()? as i32))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        Ok(out)
+        let pick = |field: &dyn Fn(&serde_json::Value) -> Option<i64>| {
+            let mut out: Vec<(u32, i32)> = v["seasonResults"]
+                .as_object()
+                .map(|o| o.iter().filter_map(|(k, r)| Some((k.parse().ok()?, field(r)? as i32))).collect())
+                .unwrap_or_default();
+            out.sort();
+            out
+        };
+        Ok((pick(&|r| r["last"]["eloRate"].as_i64()), pick(&|r| r["highest"].as_i64())))
     }
 
     /// Newest-first page of a player's matches (all types) in one season (the API only lists
@@ -225,6 +231,16 @@ impl Api {
 
     pub fn live(&self) -> Res<Live> {
         self.get(&format!("{BASE}/live"))
+    }
+
+    /// The match this player is in right now, using their private key (made in game: Profile ›
+    /// Settings › Generate & Copy API Private Key). Not cached by the API, unlike the rest.
+    pub fn user_live(&self, name: &str, key: &str) -> Res<Option<UserLive>> {
+        let v = self.get_value_key(&format!("{BASE}/users/{}/live", enc(name)), Some(key.trim()))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(v).map(Some).map_err(|e| format!("unexpected API data: {e}"))
     }
 }
 

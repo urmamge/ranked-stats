@@ -322,3 +322,24 @@ pub struct Live {
     #[serde(rename = "liveMatches", default)]
     pub matches: Vec<LiveMatch>,
 }
+
+/// `/users/{name}/live`: the match the key's owner is in (private rooms at least).
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+pub struct UserLive {
+    #[serde(rename = "lastId", default)]
+    pub last_id: Option<u64>,
+    #[serde(rename = "type", default)]
+    pub match_type: Option<u8>,
+    /// idle, counting, generate, ready, running or done.
+    #[serde(default)]
+    pub status: String,
+    /// Match time (ms) when asked.
+    #[serde(default)]
+    pub time: u64,
+    #[serde(default)]
+    pub players: Vec<Player>,
+    #[serde(default)]
+    pub timelines: Vec<TimelineEvent>,
+    #[serde(default)]
+    pub completions: Vec<Completion>,
+}
