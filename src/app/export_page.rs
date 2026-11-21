@@ -382,10 +382,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Saved {}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())).color(theme::GOOD));
                     if ui.small_button("Open").clicked() {
-                        let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                        crate::platform::open(&p);
                     }
                     if ui.small_button("Show in folder").clicked() {
-                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+                        crate::platform::show_in_folder(&p);
                     }
                 });
             }

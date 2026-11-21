@@ -193,7 +193,7 @@ pub struct App {
     open_player: Option<String>,
     export: export_page::ExportView,
     engine: Arc<crate::overlay::engine::Engine>,
-    _tray: Option<tray_icon::TrayIcon>,
+    _tray: Option<crate::tray::Tray>,
     settings_error: Option<String>,
     /// Started at login: frames left before hiding to the tray (eframe shows the window after
     /// its first frame whatever the builder said).
@@ -624,7 +624,7 @@ fn diff_colour(d: f64, lower_is_better: bool) -> Color32 {
 
 fn open_url(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") {
-        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        crate::platform::open(url);
     }
 }
 
@@ -2602,7 +2602,7 @@ impl App {
 
                     ui.label("Windows");
                     ui.vertical(|ui| {
-                        ui.checkbox(&mut draft.start_with_windows, "Start with Windows (in the system tray)");
+                        ui.checkbox(&mut draft.start_with_windows, if cfg!(windows) { "Start with Windows (in the system tray)" } else { "Start at login (in the system tray)" });
                         ui.checkbox(&mut draft.close_to_tray, "Closing the window keeps it running in the tray");
                         ui.label(RichText::new("Overlays only work while the app runs. Quit it from the tray icon's menu.").size(12.0).color(theme::DIM));
                         if let Some(e) = &self.settings_error {

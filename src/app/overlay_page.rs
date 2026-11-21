@@ -207,7 +207,7 @@ impl App {
                                 self.ov.copied = Some(std::time::Instant::now());
                             }
                             if ui.button("Open in browser").clicked() {
-                                let _ = std::process::Command::new("explorer").arg(&url).spawn();
+                                crate::platform::open(&url);
                             }
                             if self.ov.copied.is_some_and(|t| t.elapsed().as_secs() < 3) {
                                 ui.label(RichText::new("Copied").color(theme::GOOD));
@@ -433,7 +433,11 @@ impl App {
                                 ui.label("Font name");
                                 ui.add(egui::TextEdit::singleline(&mut o.font).hint_text("e.g. Minecraft").desired_width(200.0));
                             });
-                            dim(ui, "Exactly as Windows names it (Settings › Personalisation › Fonts). OBS can only use fonts installed on this PC.");
+                            dim(ui, if cfg!(windows) {
+                                "Exactly as Windows names it (Settings › Personalisation › Fonts). OBS can only use fonts installed on this PC."
+                            } else {
+                                "Exactly as the font is named (fc-list : family). OBS can only use fonts installed on this PC."
+                            });
                         }
                         ui.horizontal(|ui| {
                             ui.label("Font size");

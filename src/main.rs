@@ -11,6 +11,7 @@ mod heads;
 mod loader;
 mod model;
 mod names;
+mod platform;
 mod overlay;
 #[cfg(debug_assertions)]
 mod selftest;
@@ -40,7 +41,10 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ranked Stats")
-            .with_visible(!tray::started_minimised())
+            // Linux: starts shown and minimises itself a few frames in (see App::hide_in); a
+            // hidden window there couldn't be brought back.
+            .with_visible(!(cfg!(windows) && tray::started_minimised()))
+            .with_app_id("ranked-stats")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(std::sync::Arc::new(window_icon())),
