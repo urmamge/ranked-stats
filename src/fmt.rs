@@ -85,7 +85,18 @@ fn offset_secs(unix: i64) -> i64 {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: the C library's local time zone (from /etc/localtime or TZ).
+#[cfg(unix)]
+fn offset_secs(unix: i64) -> i64 {
+    let t = unix as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff as i64
+}
+
+#[cfg(not(any(windows, unix)))]
 fn offset_secs(_: i64) -> i64 {
     0
 }

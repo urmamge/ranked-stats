@@ -2,12 +2,18 @@
 //!
 //! The window is shown and hidden with Win32 directly: once eframe's window is hidden it stops
 //! running frames, so a viewport command could never bring it back.
+//!
+//! Linux: the tray icon (StatusNotifier, shown by KDE's system tray) runs on its own GTK
+//! thread, as tray-icon needs a GTK main loop there. Wayland doesn't let apps hide their own
+//! window, so "hide" minimises it and "show" un-minimises and asks for focus. Start at login is
+//! a file in ~/.config/autostart.
 
 use std::sync::Arc;
 
 use eframe::egui;
 
 const TITLE: &str = "Ranked Stats";
+#[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Started by Windows at login: stay in the tray.
@@ -73,6 +79,12 @@ pub fn show() {
     #[cfg(windows)]
     win::show();
     if let Some(c) = CTX.get() {
+        #[cfg(not(windows))]
+        {
+            c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            c.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         c.request_repaint();
     }
 }
@@ -80,14 +92,59 @@ pub fn show() {
 pub fn hide() {
     #[cfg(windows)]
     win::hide();
+    #[cfg(not(windows))]
+    if let Some(c) = CTX.get() {
+        // X11 (see main): really hide it, so it leaves the taskbar; the tray brings it back.
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            c.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
 }
 
-/// The tray icon (keep it alive: dropping it removes the icon). Click it to open the window;
-/// right-click for Open / Quit.
-pub fn create(ctx: &egui::Context, names: Arc<crate::names::Names>) -> Option<tray_icon::TrayIcon> {
+/// Keeps the tray icon alive (dropping it removes the icon).
+pub struct Tray {
+    #[cfg(windows)]
+    _icon: tray_icon::TrayIcon,
+}
+
+/// The tray icon. Click it to open the window; right-click for Open / Quit.
+#[cfg(windows)]
+pub fn create(ctx: &egui::Context, names: Arc<crate::names::Names>) -> Option<Tray> {
+    let _ = CTX.set(ctx.clone());
+    build(names).map(|icon| Tray { _icon: icon })
+}
+
+/// Linux: the icon lives on a GTK thread for the whole run.
+#[cfg(not(windows))]
+pub fn create(ctx: &egui::Context, names: Arc<crate::names::Names>) -> Option<Tray> {
+    let _ = CTX.set(ctx.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            if gtk::init().is_err() {
+                let _ = tx.send(false);
+                return;
+            }
+            match build(names) {
+                Some(_icon) => {
+                    let _ = tx.send(true);
+                    gtk::main();
+                }
+                None => {
+                    let _ = tx.send(false);
+                }
+            }
+        })
+        .ok()?;
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?.then_some(Tray {})
+}
+
+fn build(names: Arc<crate::names::Names>) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let _ = CTX.set(ctx.clone());
     let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?.to_rgba8();
     let small = image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3);
     let icon = tray_icon::Icon::from_rgba(small.into_raw(), 32, 32).ok()?;
@@ -113,6 +170,7 @@ pub fn create(ctx: &egui::Context, names: Arc<crate::names::Names>) -> Option<tr
 }
 
 /// Adds or removes the login entry (HKCU Run key, no admin), pointing at this exe.
+#[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
@@ -129,6 +187,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 }
 
 /// Is the login entry there?
+#[cfg(windows)]
 pub fn autostart_on() -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
@@ -136,6 +195,40 @@ pub fn autostart_on() -> bool {
         .creation_flags(0x0800_0000)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(windows))]
+fn autostart_file() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("autostart").join("ranked-stats.desktop"))
+}
+
+/// Linux: ~/.config/autostart/ranked-stats.desktop, started with --minimised.
+#[cfg(not(windows))]
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let file = autostart_file().ok_or("no config folder")?;
+    if !on {
+        let _ = std::fs::remove_file(&file);
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    let entry = format!(
+        "[Desktop Entry]
+Type=Application
+Name={TITLE}
+Exec=\"{}\" --minimised
+Icon=ranked-stats
+Terminal=false
+X-GNOME-Autostart-enabled=true
+",
+        exe.display()
+    );
+    std::fs::write(&file, entry).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn autostart_on() -> bool {
+    autostart_file().is_some_and(|f| f.exists())
 }
 
 /// If a copy is already running (its overlay server answers), ask it to show itself (unless
@@ -158,6 +251,7 @@ pub fn already_running(port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     /// Same command as `set_autostart`, under a throwaway name, read back, then removed.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn run_key_round_trip() {

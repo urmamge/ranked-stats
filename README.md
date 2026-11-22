@@ -1,6 +1,6 @@
 # Ranked Stats
 
-A small Windows app for MCSR Ranked stats, built to cover what the Ranked Cards Discord bot
+A small Windows (and Linux) app for MCSR Ranked stats, built to cover what the Ranked Cards Discord bot
 shows, plus **private rooms**, which Ranked Cards leaves out.
 
 - **Public / Private rooms tabs** on every player page.
@@ -48,6 +48,27 @@ Rust (gnullvm toolchain + llvm-mingw, see `.cargo/config.toml`).
 cargo test
 powershell -File scripts/install.ps1   # release build, Start menu + desktop shortcut
 ```
+
+### Linux (branch `linux-support`, not tested on Linux yet)
+
+```sh
+sudo pacman -S --needed rust gtk3 libappindicator-gtk3
+scripts/install-linux.sh   # ~/.local/bin/ranked-stats + icon + app menu entry
+```
+
+- Data: `~/.config/ranked-stats` (settings, comparison sample) and
+  `~/.local/share/ranked-stats` (match cache, heads, names). Copy both from Windows
+  (`%APPDATA%anked-stats`, `%LOCALAPPDATA%anked-stats`); the comparison sample took
+  days to collect.
+- Tray icon through KDE's system tray. Wayland doesn't let an app hide its own window, so
+  closing to the tray minimises it, and clicking the tray icon un-minimises it and asks KWin
+  for focus (KWin may just highlight it in the taskbar instead).
+- "Start at login" writes `~/.config/autostart/ranked-stats.desktop` (`--minimised`).
+- Fonts: the system sans-serif from fontconfig (Noto Sans on KDE) for the UI and PNG exports.
+- MCSR Ranked open: the Hermes pid file's process must be `java`; start time from `/proc`.
+  Instances are looked for in `~/.local/share/PrismLauncher`, the Flatpak Prism and
+  `~/.minecraft`.
+- OBS overlays: same `localhost` server, nothing changes.
 
 Debug builds can screenshot their own pages: `RS_SHOTS=overview:public,splits:private
 RS_SHOT_DIR=<dir> target/debug/ranked-stats.exe`.

@@ -79,14 +79,14 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Segoe UI from C:\Windows\Fonts when it's there.
+/// Segoe UI from C:\Windows\Fonts when it's there (Linux: the system sans-serif, see platform.rs).
 pub fn fonts(ctx: &egui::Context) {
+    use crate::platform::{Font, font};
     use egui::{FontData, FontDefinitions, FontFamily};
     use std::sync::Arc;
-    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())).join("Fonts");
     let mut defs = FontDefinitions::default();
-    for (name, file) in [("segoe-sb", "seguisb.ttf"), ("segoe", "segoeui.ttf")] {
-        if let Ok(b) = std::fs::read(dir.join(file)) {
+    for (name, kind) in [("segoe-sb", Font::SemiBold), ("segoe", Font::Regular)] {
+        if let Some(b) = font(kind) {
             defs.font_data.insert(name.into(), Arc::new(FontData::from_owned(b)));
         }
     }
@@ -100,7 +100,7 @@ pub fn fonts(ctx: &egui::Context) {
         defs.families.insert(FontFamily::Name("bold".into()), p);
     }
     // symbols Segoe UI lacks (★ ☆ ✕), from Segoe UI Symbol
-    if let Ok(b) = std::fs::read(dir.join("seguisym.ttf")) {
+    if let Some(b) = font(Font::Symbols) {
         defs.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(b)));
         for fam in [FontFamily::Proportional, FontFamily::Name("bold".into())] {
             defs.families.entry(fam).or_default().push("symbols".into());

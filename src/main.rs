@@ -11,6 +11,7 @@ mod heads;
 mod loader;
 mod model;
 mod names;
+mod platform;
 mod overlay;
 #[cfg(debug_assertions)]
 mod selftest;
@@ -32,6 +33,13 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Linux: Wayland doesn't let an app hide its own window (closing to the tray could only
+    // minimise, leaving it in the taskbar). Under XWayland hiding works, so use X11.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RS_WAYLAND").is_none() {
+        // Safe: nothing else is running yet. Set RS_WAYLAND=1 to stay on Wayland.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
     // one copy at a time: a second one just brings the first back
     if tray::already_running(config::Settings::load().overlay_port) {
         return Ok(());
@@ -40,7 +48,10 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ranked Stats")
-            .with_visible(!tray::started_minimised())
+            // Linux: starts shown and minimises itself a few frames in (see App::hide_in); a
+            // hidden window there couldn't be brought back.
+            .with_visible(!(cfg!(windows) && tray::started_minimised()))
+            .with_app_id("ranked-stats")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(std::sync::Arc::new(window_icon())),

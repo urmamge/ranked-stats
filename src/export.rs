@@ -579,11 +579,11 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    /// Segoe UI from the Windows fonts folder (Arial if it's missing).
+    /// Segoe UI from the Windows fonts folder (Arial if it's missing); Linux: the system sans-serif.
     pub fn load() -> Option<Fonts> {
-        let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())).join("Fonts");
-        let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok()).and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok());
-        Some(Fonts { regular: read(&["segoeui.ttf", "arial.ttf"])?, bold: read(&["seguisb.ttf", "arialbd.ttf", "segoeui.ttf"])? })
+        use crate::platform::{Font, font};
+        let read = |k: Font| font(k).and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok());
+        Some(Fonts { regular: read(Font::Regular)?, bold: read(Font::Bold).or_else(|| read(Font::Regular))? })
     }
 
     fn width(&self, s: &str, px: f32, bold: bool) -> f32 {

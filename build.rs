@@ -1,5 +1,9 @@
 // Embeds the app icon in the exe.
 fn main() {
+    // Linux gets its icon from the .desktop file.
+    if std::env::var("CARGO_CFG_WINDOWS").is_err() {
+        return;
+    }
     println!("cargo:rerun-if-changed=assets/icon.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=WINDRES");

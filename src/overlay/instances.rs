@@ -44,8 +44,9 @@ fn is_ranked(dir: &Path) -> bool {
 /// Prism Launcher / MultiMC instances and the official launcher's folder, plus `extra`.
 pub fn find(extra: &[String]) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = extra.iter().filter(|s| !s.trim().is_empty()).map(PathBuf::from).collect();
-    if let Some(appdata) = dirs::data_dir() {
-        candidates.push(appdata.join(".minecraft"));
+    let (games, roots) = crate::platform::launcher_roots();
+    candidates.extend(games);
+    for appdata in roots {
         for launcher in ["PrismLauncher", "MultiMC", "PolyMC"] {
             if let Ok(rd) = std::fs::read_dir(appdata.join(launcher).join("instances")) {
                 for e in rd.flatten() {
@@ -119,7 +120,28 @@ fn java_running(pid: u32) -> Option<i64> {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: the process's exe is `java`; its start time comes from /proc (clock ticks after boot).
+#[cfg(target_os = "linux")]
+fn java_running(pid: u32) -> Option<i64> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let exe = std::fs::read_link(proc.join("exe")).ok()?;
+    let name = exe.file_name()?.to_string_lossy().to_string();
+    if name != "java" && name != "javaw" {
+        return None;
+    }
+    let started = (|| {
+        let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+        // fields after the ")" closing the command name; starttime is field 22 overall
+        let after = &stat[stat.rfind(')')? + 2..];
+        let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+        let btime: i64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        Some(btime + (ticks / hz.max(1) as u64) as i64)
+    })();
+    Some(started.unwrap_or_else(crate::fmt::now))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn java_running(_: u32) -> Option<i64> {
     None
 }
