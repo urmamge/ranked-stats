@@ -33,6 +33,13 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Linux: Wayland doesn't let an app hide its own window (closing to the tray could only
+    // minimise, leaving it in the taskbar). Under XWayland hiding works, so use X11.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RS_WAYLAND").is_none() {
+        // Safe: nothing else is running yet. Set RS_WAYLAND=1 to stay on Wayland.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
     // one copy at a time: a second one just brings the first back
     if tray::already_running(config::Settings::load().overlay_port) {
         return Ok(());

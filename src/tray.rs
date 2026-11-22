@@ -94,7 +94,12 @@ pub fn hide() {
     win::hide();
     #[cfg(not(windows))]
     if let Some(c) = CTX.get() {
-        c.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        // X11 (see main): really hide it, so it leaves the taskbar; the tray brings it back.
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            c.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
     }
 }
 
