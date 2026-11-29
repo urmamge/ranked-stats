@@ -139,12 +139,12 @@ RS_SHOT_DIR=<dir> target/debug/ranked-stats`. `src/selftest.rs` and the `RS_*` c
 Releases: bump the version in `Cargo.toml`, then `git tag v0.1.0 && git push origin v0.1.0`.
 The Release workflow builds everything into a draft release to check and publish.
 
-Issues and pull requests are welcome.
+If you want to fix something or add a feature, open an issue or a pull request.
 
 ## Support
 
-If you find it useful, you can support it on [Ko-fi](https://ko-fi.com/urmamge) or through
-[GitHub Sponsors](https://github.com/sponsors/urmamge). There's a Ko-fi button in the app too.
+If it's useful to you, there's a [Ko-fi](https://ko-fi.com/urmamge) (the button in the app goes
+there too) and [GitHub Sponsors](https://github.com/sponsors/urmamge).
 
 ## Licence
 
