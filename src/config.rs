@@ -90,7 +90,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            default_player: "lady_slayer".into(),
+            default_player: String::new(),
             period: Period::Days(30),
             include_casual: false,
             public_rules: Rules { exclude_deaths: false, drop_outliers: false },

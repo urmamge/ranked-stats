@@ -6,10 +6,10 @@
 #   - from the release download (ranked-stats-linux-x64.tar.gz): installs the binary next to it
 #   - from a clone of the repo (scripts/install-linux.sh): builds a release first
 #
-# Runtime needs GTK 3, libxdo and an appindicator library for the tray icon:
-#   Arch:          sudo pacman -S --needed gtk3 xdotool libappindicator-gtk3
-#   Debian/Ubuntu: sudo apt install libgtk-3-0 libxdo3 libayatana-appindicator3-1
-#   Fedora:        sudo dnf install gtk3 libxdo libappindicator-gtk3
+# Runtime needs GTK 3 and an appindicator library for the tray icon:
+#   Arch:          sudo pacman -S --needed gtk3 libappindicator-gtk3
+#   Debian/Ubuntu: sudo apt install libgtk-3-0 libayatana-appindicator3-1
+#   Fedora:        sudo dnf install gtk3 libappindicator-gtk3
 # Building also needs Rust (and the -dev packages on Debian/Ubuntu).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

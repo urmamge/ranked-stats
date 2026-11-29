@@ -24,13 +24,13 @@ Either:
 - `ranked-stats-linux-x64.tar.gz`: unpack it and run `./install.sh`, which puts it in
   `~/.local/bin` and adds it to your app menu.
 
-Both need GTK 3, libxdo and an appindicator library (for the tray icon). Most desktops already
-have them; if it won't start, install:
+Both need GTK 3 and an appindicator library (for the tray icon). Most desktops already have
+them; if it won't start or there's no tray icon, install:
 
 ```sh
-sudo pacman -S --needed gtk3 xdotool libappindicator-gtk3              # Arch
-sudo apt install libgtk-3-0 libxdo3 libayatana-appindicator3-1         # Debian / Ubuntu
-sudo dnf install gtk3 libxdo libappindicator-gtk3                      # Fedora
+sudo pacman -S --needed gtk3 libappindicator-gtk3              # Arch
+sudo apt install libgtk-3-0 libayatana-appindicator3-1         # Debian / Ubuntu
+sudo dnf install gtk3 libappindicator-gtk3                     # Fedora
 ```
 
 The AppImage also needs FUSE 2 (`libfuse2` / `fuse2`) like any AppImage. On GNOME the tray icon
@@ -117,8 +117,8 @@ shortcuts. I build with the gnullvm toolchain and llvm-mingw (linker paths in my
 `~/.cargo/config.toml`, see `.github/workflows/release.yml` for the same setup in CI), but the
 normal MSVC toolchain works too.
 
-Linux: install the `-dev` packages (`libgtk-3-dev libxdo-dev libayatana-appindicator3-dev
-libssl-dev` on Debian/Ubuntu; on Arch the packages above plus `rust`), then
+Linux: install the `-dev` packages (`libgtk-3-dev libayatana-appindicator3-dev libssl-dev` on
+Debian/Ubuntu; on Arch the packages above plus `rust`), then
 `scripts/install-linux.sh` builds and installs it like the tarball does.
 
 Linux notes:

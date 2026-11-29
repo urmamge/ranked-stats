@@ -99,7 +99,10 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(160.0).font(theme::bold(16.0)));
             ui.add_space(12.0);
             ui.label(RichText::new("Player").color(theme::DIM));
-            let default_label = format!("Default player ({})", self.settings.default_player);
+            let default_label = match self.settings.default_player.trim() {
+                "" => "Default player (none set)".to_string(),
+                p => format!("Default player ({p})"),
+            };
             let shown = o.player.clone().unwrap_or_else(|| default_label.clone());
             egui::ComboBox::from_id_salt("ov-player").selected_text(shown).width(220.0).show_ui(ui, |ui| {
                 if ui.selectable_label(o.player.is_none(), &default_label).clicked() {
