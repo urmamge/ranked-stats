@@ -239,7 +239,7 @@ impl Engine {
                 continue;
             }
 
-            // 1. Is MCSR Ranked open?
+            // Is MCSR Ranked open?
             if dirs_for.as_ref().is_none_or(|(d, t)| *d != cfg.ranked_dirs || t.elapsed() > Duration::from_secs(60)) {
                 dirs = instances::find(&cfg.ranked_dirs);
                 dirs_for = Some((cfg.ranked_dirs.clone(), Instant::now()));
@@ -251,7 +251,7 @@ impl Engine {
             let ranked_open = ranked.open.is_some();
             self.status.lock().unwrap().ranked = ranked.clone();
 
-            // 2. Keep each (player, span) loaded.
+            // Keep each (player, span) loaded.
             let player_of = |o: &OverlayConfig| o.player.clone().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| cfg.default_player.clone());
             let season_start = cfg.season.map(|s| s.1);
             for o in &cfg.overlays {
@@ -303,7 +303,7 @@ impl Engine {
                 }
             }
 
-            // 3. Live matches, for players with live parts on an overlay that can show now.
+            // Live matches, for players with live parts on an overlay that can show now.
             let key = cfg.key.trim().to_string();
             let budget_low = |min: u32| api.budget().is_some_and(|b| b.remaining < min);
             let mut want_public = false;
@@ -421,7 +421,7 @@ impl Engine {
                 s.live = live_msgs;
             }
 
-            // 4. Each overlay's numbers and payload.
+            // Each overlay's numbers and payload.
             let mut out = HashMap::new();
             for o in &cfg.overlays {
                 let name = player_of(o);

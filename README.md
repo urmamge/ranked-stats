@@ -1,25 +1,25 @@
 # Ranked Stats
 
 A small Windows (and Linux) app for MCSR Ranked stats, built to cover what the Ranked Cards Discord bot
-shows, plus **private rooms**, which Ranked Cards leaves out.
+shows, plus private rooms, which Ranked Cards leaves out.
 
-- **Public / Private rooms tabs** on every player page.
+- Public / Private rooms tabs on every player page.
   - Public: ranked matches (casual optional), deaths included in split times, like Ranked Cards.
   - Private rooms: splits with a death are left out of the averages, and so are AFK/outlier
     splits. Deaths still show up in their own columns: how often you die in each split and
     how that compares with other players.
   - Death resets (dying on purpose after setting your spawn, the API's `death_spawnpoint`)
     are part of the route: they never count as deaths and are shown separately.
-- **Period** picker in the top bar (Lifetime, last 90 / 30 days, this season, custom days)
+- Period picker in the top bar (Lifetime, last 90 / 30 days, this season, custom days)
   for every player page. "This season" goes by each match's season number.
-- **Splits**: average per split, compared with other players at your rank (percentile, %
+- Splits: average per split, compared with other players at your rank (percentile, %
   faster/slower, death rate vs others, head to head against your opponents), radar chart,
   strongest splits / what to work on.
-- **Overworld & Bastion**: the same breakdown per seed type and bastion type.
-- **Matches**: history; each match opens in a pop-up with a split timeline (deaths, death
+- Overworld & Bastion: the same breakdown per seed type and bastion type.
+- Matches: history; each match opens in a pop-up with a split timeline (deaths, death
   resets, seed resets, finish).
-- **Graphs**: Elo, finish time and each split over time with a rolling average.
-- **Leaderboards** (Elo, phase points, fastest times), **weekly race**, **live matches**.
+- Graphs: Elo, finish time and each split over time with a rolling average.
+- Leaderboards (Elo, phase points, fastest times), weekly race, live matches.
 - Search any player; the default player (Settings) opens on start.
 - Each player's profile and match list is saved, so a saved player opens instantly and still
   shows when the API limit is used up. Before listing a long history (estimated from their
@@ -42,14 +42,15 @@ are meant to catch, unlike a mean and standard deviation. Only slow splits are r
 
 ## Build
 
-Rust (gnullvm toolchain + llvm-mingw, see `.cargo/config.toml`).
+Rust. On Windows I build with the gnullvm toolchain and llvm-mingw (the linker paths are in my
+user-level `~/.cargo/config.toml`, not this repo).
 
 ```
 cargo test
 powershell -File scripts/install.ps1   # release build, Start menu + desktop shortcut
 ```
 
-### Linux (branch `linux-support`, not tested on Linux yet)
+### Linux
 
 ```sh
 sudo pacman -S --needed rust gtk3 libappindicator-gtk3
@@ -58,11 +59,11 @@ scripts/install-linux.sh   # ~/.local/bin/ranked-stats + icon + app menu entry
 
 - Data: `~/.config/ranked-stats` (settings, comparison sample) and
   `~/.local/share/ranked-stats` (match cache, heads, names). Copy both from Windows
-  (`%APPDATA%anked-stats`, `%LOCALAPPDATA%anked-stats`); the comparison sample took
+  (`%APPDATA%\ranked-stats`, `%LOCALAPPDATA%\ranked-stats`); the comparison sample took
   days to collect.
-- Tray icon through KDE's system tray. Wayland doesn't let an app hide its own window, so
-  closing to the tray minimises it, and clicking the tray icon un-minimises it and asks KWin
-  for focus (KWin may just highlight it in the taskbar instead).
+- Tray icon through KDE's system tray. Wayland doesn't let an app hide its own window, so the
+  app runs under XWayland, where closing really hides it to the tray. `RS_WAYLAND=1` keeps it
+  on Wayland, but then closing can only minimise it.
 - "Start at login" writes `~/.config/autostart/ranked-stats.desktop` (`--minimised`).
 - Fonts: the system sans-serif from fontconfig (Noto Sans on KDE) for the UI and PNG exports.
 - MCSR Ranked open: the Hermes pid file's process must be `java`; start time from `/proc`.

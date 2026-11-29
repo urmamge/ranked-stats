@@ -218,7 +218,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
         let mut approved: Option<usize> = None;
         let dir = &args.players_dir;
 
-        // 1. Whatever is saved, straight away.
+        // Whatever is saved, straight away.
         let mut cache = PlayerCache::load(dir, &args.name).unwrap_or_default();
         if let Some(p) = &cache.profile {
             let uuid = p.uuid.clone();
@@ -259,7 +259,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             });
         };
 
-        // 2. Refresh the profile and the match list (cheap: one request per 100 matches).
+        // Refresh the profile and the match list (cheap: one request per 100 matches).
         baseline.busy.fetch_add(1, Ordering::Relaxed);
         let listed: Res<()> = (|| {
             set(&|d| d.progress = Some("Checking for new matches…".into()));
@@ -384,7 +384,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             return finish(None, Some("Cancelled. Showing saved matches only.".into()));
         }
 
-        // 3. Matches in the period that aren't saved yet.
+        // Matches in the period that aren't saved yet.
         let uuid = cache.profile.as_ref().unwrap().uuid.clone();
         let have: HashSet<u64> = data.lock().unwrap().matches.iter().map(|m| m.m.id).collect();
         let mut missing = vec![];
@@ -419,7 +419,7 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
             }
         }
 
-        // 4. Download, newest first, waiting out the API limit when it's hit.
+        // Download, newest first, waiting out the API limit when it's hit.
         baseline.busy.fetch_add(1, Ordering::Relaxed);
         let total = take;
         let mut loaded = vec![];

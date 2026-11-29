@@ -4,9 +4,9 @@
 //! running frames, so a viewport command could never bring it back.
 //!
 //! Linux: the tray icon (StatusNotifier, shown by KDE's system tray) runs on its own GTK
-//! thread, as tray-icon needs a GTK main loop there. Wayland doesn't let apps hide their own
-//! window, so "hide" minimises it and "show" un-minimises and asks for focus. Start at login is
-//! a file in ~/.config/autostart.
+//! thread, as tray-icon needs a GTK main loop there. The app runs under XWayland (see main) so
+//! hiding really hides the window; with RS_WAYLAND=1 it can only minimise. Start at login is a
+//! file in ~/.config/autostart.
 
 use std::sync::Arc;
 

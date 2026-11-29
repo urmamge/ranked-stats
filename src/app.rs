@@ -195,6 +195,9 @@ pub struct App {
     engine: Arc<crate::overlay::engine::Engine>,
     _tray: Option<crate::tray::Tray>,
     settings_error: Option<String>,
+    /// Width the top bar's right-hand buttons took last frame, to tell if they fit next to
+    /// the player or need their own row.
+    top_right_w: f32,
     /// Started at login: frames left before hiding to the tray (eframe shows the window after
     /// its first frame whatever the builder said).
     hide_in: u8,
@@ -253,6 +256,7 @@ impl App {
         let mut app = App {
             _tray: tray,
             settings_error: None,
+            top_right_w: 560.0,
             hide_in: if crate::tray::started_minimised() { 3 } else { 0 },
             engine,
             ov: overlay_page::OverlayView::default(),
@@ -363,7 +367,6 @@ impl App {
     }
 
     /// (current season number, its start) once known.
-    /// (current season, when it started).
     fn current_season(&self) -> Option<(u32, i64)> {
         let fetched = self.season.as_ref().and_then(|f| match f.lock().unwrap().as_ref() {
             Some(Ok(lb)) => lb.season.as_ref().map(|s| s.number),
@@ -1010,9 +1013,9 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
-        // too narrow for everything on one line: the buttons on the right go on a second one
-        let narrow = ui.available_width() < 1180.0;
-        ui.horizontal(|ui| {
+        // buttons on the right get their own row when they don't fit after the name and buttons
+        let mut fits = false;
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Ranked Stats").font(theme::bold(18.0)));
             ui.add_space(16.0);
             self.search_box(ui);
@@ -1048,18 +1051,22 @@ impl App {
                 }
             }
             self.favourites_menu(ui);
-            if !narrow {
+            fits = ui.available_size_before_wrap().x >= self.top_right_w + 16.0;
+            if fits {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_right(ui));
             }
         });
-        if narrow {
+        if !fits {
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_right(ui));
         }
     }
 
-    /// Settings, Export, Refresh and the period picker (right to left).
+    /// Ko-fi, Settings, Export, Refresh and the period picker (right to left).
     fn top_right(&mut self, ui: &mut Ui) {
+                if ui.button("Ko-fi").on_hover_text("Support Ranked Stats on Ko-fi (ko-fi.com/urmamge)").clicked() {
+                    open_url("https://ko-fi.com/urmamge");
+                }
                 if ui.button("Settings").clicked() {
                     let mut d = self.settings.clone();
                     d.start_with_windows = crate::tray::autostart_on();
@@ -1076,6 +1083,7 @@ impl App {
                     self.reload_player();
                 }
                 self.period_picker(ui);
+                self.top_right_w = ui.min_rect().width();
     }
 
     /// Favourite players, one click to open.
@@ -1667,7 +1675,7 @@ impl App {
         }
     }
 
-    // ---------- Overview ----------
+    // ---------- Overview stats ----------
 
     fn season_stats(&self, pr: &model::Profile) -> Vec<Stat> {
         let s = &pr.statistics.season;

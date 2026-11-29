@@ -41,7 +41,6 @@ fn tier_index(elo: Option<i32>) -> Option<usize> {
     Some(Tier::ALL.iter().position(|t| *t == Tier::of(e)).unwrap())
 }
 
-/// Ranks with a player in this match (a match counts towards each).
 impl SeasonData {
     /// Adds a match, or swaps in a re-download that has steps for one saved without them.
     fn insert(&mut self, id: u64, runs: Vec<Run>) {
@@ -73,6 +72,7 @@ impl SeasonData {
     }
 }
 
+/// Ranks with a player in this match (a match counts towards each).
 fn tiers_of_runs(runs: &[Run]) -> [bool; 6] {
     let mut t = [false; 6];
     for r in runs {
