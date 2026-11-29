@@ -148,6 +148,8 @@ fn java_running(_: u32) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    // backslash paths only split into folders on Windows
+    #[cfg(windows)]
     #[test]
     fn instance_names() {
         use std::path::Path;

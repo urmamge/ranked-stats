@@ -1,0 +1,146 @@
+# Builds a release when a version tag is pushed (git tag v0.1.0 && git push origin v0.1.0):
+# the Windows exe, a Linux AppImage and a Linux tarball with an install script, then puts them
+# in a draft release to check and publish by hand.
+#
+# Run it from the Actions tab (Run workflow) to get the builds as artifacts without a release.
+# File names have no version in them, so "Start at login" keeps working after an update.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $v"; exit 1; }
+
+  linux:
+    needs: check
+    # oldest supported Ubuntu, so the binary runs on older glibc too
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libssl-dev file
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Tarball
+        run: |
+          mkdir -p dist ranked-stats
+          cp target/release/ranked-stats ranked-stats/
+          cp assets/icon-256.png ranked-stats/ranked-stats.png
+          cp scripts/install-linux.sh ranked-stats/install.sh
+          cp LICENSE ranked-stats/
+          tar czf dist/ranked-stats-linux-x64.tar.gz ranked-stats
+      # The tray library is loaded at runtime, so linuxdeploy can't see it: named by hand.
+      - name: AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          DEPLOY_GTK_VERSION: 3
+          LDAI_OUTPUT: dist/ranked-stats-x86_64.AppImage
+        run: |
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          wget -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
+          cp assets/icon-256.png ranked-stats.png
+          cat > ranked-stats.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Ranked Stats
+          Comment=MCSR Ranked stats
+          Exec=ranked-stats
+          Icon=ranked-stats
+          Terminal=false
+          Categories=Game;Utility;
+          StartupWMClass=ranked-stats
+          DESKTOP
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            --executable target/release/ranked-stats \
+            --desktop-file ranked-stats.desktop \
+            --icon-file ranked-stats.png \
+            --library /usr/lib/x86_64-linux-gnu/libayatana-appindicator3.so.1 \
+            --plugin gtk \
+            --output appimage
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    env:
+      LLVM_MINGW_VERSION: "20261104"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (gnullvm) and llvm-mingw
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal
+          rustup default stable-x86_64-pc-windows-gnullvm
+          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
+          Expand-Archive "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath $env:RUNNER_TEMP
+          $l = ("$env:RUNNER_TEMP\$name" -replace '\\', '/')
+          @(
+            "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$l/bin/x86_64-w64-mingw32-clang.exe"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-static -L native=$l/x86_64-w64-mingw32/lib"
+            "CC_x86_64_pc_windows_gnullvm=$l/bin/x86_64-w64-mingw32-clang.exe"
+            "CXX_x86_64_pc_windows_gnullvm=$l/bin/x86_64-w64-mingw32-clang++.exe"
+            "AR_x86_64_pc_windows_gnullvm=$l/bin/llvm-ar.exe"
+            "WINDRES=$l/bin/x86_64-w64-mingw32-windres.exe"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/release/ranked-stats.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Release notes
+        run: |
+          cat > notes.md <<'NOTES'
+          | | Download |
+          |---|---|
+          | Windows | `ranked-stats.exe`: no installer, just run it |
+          | Linux | `ranked-stats-x86_64.AppImage`: make it executable and run it |
+          | Linux (installed) | `ranked-stats-linux-x64.tar.gz`: unpack and run `./install.sh` |
+
+          Windows may show a SmartScreen warning the first time, as the exe isn't signed: More info → Run anyway.
+
+          See the README for what each page shows and how the OBS overlays work.
+          NOTES
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: ${{ github.ref_name }}
+          body_path: notes.md
+          files: |
+            out/windows/ranked-stats.exe
+            out/linux/ranked-stats-x86_64.AppImage
+            out/linux/ranked-stats-linux-x64.tar.gz

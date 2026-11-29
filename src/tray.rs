@@ -210,7 +210,11 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         let _ = std::fs::remove_file(&file);
         return Ok(());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // an AppImage runs from a new mount point each time: point at the AppImage file itself
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(a) => std::path::PathBuf::from(a),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
     std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     let entry = format!(
         "[Desktop Entry]
