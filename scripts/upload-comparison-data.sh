@@ -17,11 +17,14 @@ src="$dir/s$season.v2.jsonl"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-gzip -9c "$src" > "$tmp/s$season.v2.jsonl.gz"
+# a match re-downloaded for its step times is saved again further down the file; only the
+# newest line for each match is kept (the app ignores the older ones anyway)
+tac "$src" | awk -F'[:,]' '!seen[$2]++' | tac > "$tmp/s$season.v2.jsonl"
+gzip -9 "$tmp/s$season.v2.jsonl"
 
 if ! gh release view comparison-data >/dev/null 2>&1; then
     gh release create comparison-data --prerelease --latest=false --title "Comparison data" \
         --notes "Shared comparison data the app downloads on first start. Not an app release: get the app from the latest release."
 fi
 gh release upload comparison-data "$tmp/s$season.v2.jsonl.gz" --clobber
-echo "Uploaded season $season: $(wc -l < "$src") matches, $(du -h "$tmp/s$season.v2.jsonl.gz" | cut -f1)"
+echo "Uploaded season $season: $(gzip -dc "$tmp/s$season.v2.jsonl.gz" | wc -l) matches, $(du -h "$tmp/s$season.v2.jsonl.gz" | cut -f1)"

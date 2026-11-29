@@ -85,7 +85,7 @@ disk. Each match is only downloaded once.
 
 So a fresh install doesn't have to start from nothing, it downloads a shared copy of the sample
 on first start (from the [comparison-data](https://github.com/urmamge/ranked-stats/releases/tag/comparison-data)
-release here, about 3 MB, no API requests) and collects the rest from there. I refresh that copy
+release here, about 2.5 MB, no API requests) and collects the rest from there. I refresh that copy
 every so often with `scripts/upload-comparison-data.sh`.
 
 Outliers: a split counts as an outlier when it's slower than median + 3.5 × MAD (median
