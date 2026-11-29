@@ -48,6 +48,8 @@ jobs:
           cp LICENSE ranked-stats/
           tar czf dist/ranked-stats-linux-x64.tar.gz ranked-stats
       # The tray library is loaded at runtime, so linuxdeploy can't see it: named by hand.
+      # libxkbcommon and the Wayland libraries come from the user's system: 22.04's libxkbcommon
+      # crashes on newer distros' compose files, and libwayland-client is never bundled anyway.
       - name: AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
@@ -74,9 +76,14 @@ jobs:
             --desktop-file ranked-stats.desktop \
             --icon-file ranked-stats.png \
             --library /usr/lib/x86_64-linux-gnu/libayatana-appindicator3.so.1 \
+            --exclude-library 'libxkbcommon*' \
+            --exclude-library 'libwayland-*' \
             --plugin gtk \
             --output appimage
           ls -l dist
+          ./dist/ranked-stats-x86_64.AppImage --appimage-extract >/dev/null
+          if ls squashfs-root/usr/lib | grep -E '^lib(xkbcommon|wayland-)'; then echo "bundled a library it shouldn't"; exit 1; fi
+          rm -rf squashfs-root
       - uses: actions/upload-artifact@v4
         with:
           name: linux
