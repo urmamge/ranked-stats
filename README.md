@@ -85,7 +85,7 @@ disk. Each match is only downloaded once.
 
 So a fresh install doesn't have to start from nothing, it downloads a shared copy of the sample
 on first start (from the [comparison-data](https://github.com/urmamge/ranked-stats/releases/tag/comparison-data)
-release here, a few MB, no API requests) and collects the rest from there. I refresh that copy
+release here, about 3 MB, no API requests) and collects the rest from there. I refresh that copy
 every so often with `scripts/upload-comparison-data.sh`.
 
 Outliers: a split counts as an outlier when it's slower than median + 3.5 × MAD (median
@@ -101,8 +101,8 @@ Everything stays on your PC:
 - Linux: `~/.local/share/ranked-stats` (all of it)
 
 The app only talks to the MCSR Ranked API, Mojang (skins, minotar.net as a backup), GitHub (the
-shared comparison data) and, if an overlay uses one, Google Fonts. Your private key, if you add one, is only sent to MCSR Ranked.
-The overlay server only listens on `localhost`.
+shared comparison data) and, if an overlay uses one, Google Fonts. Your private key, if you add
+one, is only sent to MCSR Ranked. The overlay server only listens on `localhost`.
 
 To move to another PC (or from Windows to Linux), copy those folders across. The comparison
 sample is the bit worth keeping, as it takes days to collect.
