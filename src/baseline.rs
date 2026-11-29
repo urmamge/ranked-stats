@@ -9,9 +9,13 @@
 //! downloads. It walks the season newest to oldest; if ranks are still short at the start of
 //! the season, it makes one more pass from the newest match to fill the gaps left by older
 //! versions (which skipped ahead between pages).
+//!
+//! A fresh install starts from a shared copy on GitHub (a `comparison-data` release, uploaded
+//! with `scripts/upload-comparison-data.sh`), so it doesn't spend hours collecting matches
+//! someone else already has.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +30,8 @@ use crate::stats::{Run, Tier};
 /// reset gets closer (it'd be wasted otherwise), down to `MIN_RESERVE` in the last minute.
 const RESERVE: u32 = 200;
 const MIN_RESERVE: u32 = 20;
+
+const SHARED_URL: &str = "https://github.com/urmamge/ranked-stats/releases/download/comparison-data";
 
 pub fn reserve(secs_to_reset: u64) -> u32 {
     let scaled = (RESERVE as u64 * secs_to_reset.min(600) / 600) as u32;
@@ -98,6 +104,8 @@ pub struct SeasonData {
     /// 0 = first walk through the season, 1 = the gap-filling pass.
     pass: u8,
     pub done: bool,
+    /// Size of the shared copy merged last time, so it's only downloaded again when it changes.
+    shared: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -106,6 +114,8 @@ struct State {
     done: bool,
     #[serde(default)]
     pass: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,6 +179,7 @@ impl Baseline {
             d.cursor = s.cursor;
             d.done = s.done;
             d.pass = s.pass;
+            d.shared = s.shared;
         }
         d
     }
@@ -186,16 +197,73 @@ impl Baseline {
     }
 
     fn save_state(&self, season: u32, cursor: Option<u64>, pass: u8, done: bool) {
-        {
+        let shared = {
             let mut seasons = self.seasons.lock().unwrap();
             let cur = seasons.entry(season).or_default();
             let d = make_mut(cur);
             d.cursor = cursor;
             d.pass = pass;
             d.done = done;
-        }
+            d.shared
+        };
         std::fs::create_dir_all(&self.dir).ok();
-        let _ = std::fs::write(self.state_file(season), serde_json::to_vec(&State { cursor, done, pass }).unwrap());
+        let state = State { cursor, done, pass, shared };
+        let _ = std::fs::write(self.state_file(season), serde_json::to_vec(&state).unwrap());
+    }
+
+    /// Merges in the shared copy of this season's sample from GitHub: matches this one doesn't
+    /// have, and step times for ones saved without them. Checked once per start.
+    fn merge_shared(&self, api: &Api, season: u32) {
+        // RS_SHARED_URL: somewhere else to get it from (a fork, or a local server to test with)
+        let base = std::env::var("RS_SHARED_URL").unwrap_or_else(|_| SHARED_URL.into());
+        let url = format!("{base}/s{season}.v2.jsonl.gz");
+        let Some(size) = api.remote_size(&url) else { return };
+        if self.get(season).shared == Some(size) {
+            return;
+        }
+        self.set_status(format!("Downloading comparison data (S{season})"));
+        let mut text = String::new();
+        let Some(gz) = api.download(&url) else { return };
+        if flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut text).is_err() {
+            return;
+        }
+        let d = self.get(season);
+        let no_steps: HashSet<u64> = d.no_steps.iter().copied().collect();
+        let mut out = String::new();
+        let mut new = Vec::new();
+        for line in text.lines() {
+            let Ok(l) = serde_json::from_str::<Line>(line) else { continue };
+            let adds_steps = no_steps.contains(&l.id) && l.runs.iter().all(|r| r.steps.is_some());
+            if !d.seen.contains(&l.id) || adds_steps {
+                out.push_str(line);
+                out.push('\n');
+                new.push(l);
+            }
+        }
+        drop(d);
+        if !new.is_empty() {
+            std::fs::create_dir_all(&self.dir).ok();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.file(season)) {
+                let _ = f.write_all(out.as_bytes());
+            }
+        }
+        let (cursor, pass, done) = {
+            let mut seasons = self.seasons.lock().unwrap();
+            let d = make_mut(seasons.entry(season).or_default());
+            let oldest = new.iter().map(|l| l.id).min();
+            for l in new {
+                d.insert(l.id, l.runs);
+            }
+            // a fresh install carries on from where the shared copy got to, instead of
+            // listing the whole season again to reach it (pass 1 picks up anything newer)
+            if d.cursor.is_none() && d.pass == 0 {
+                d.cursor = oldest;
+            }
+            d.shared = Some(size);
+            (d.cursor, d.pass, d.done)
+        };
+        self.save_state(season, cursor, pass, done);
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Once the sample is big enough: re-download one match saved before steps were recorded.
@@ -271,11 +339,15 @@ impl Baseline {
     pub fn crawl(self: Arc<Self>, api: Arc<Api>, names: Arc<crate::names::Names>, wake: impl Fn() + Send + 'static) {
         // matches whose re-download failed this session (tried 3 times)
         let mut failed: HashMap<u64, u8> = HashMap::new();
+        let mut checked_shared = HashSet::new();
         loop {
             let Some((season, target)) = *self.want.lock().unwrap() else {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             };
+            if checked_shared.insert(season) {
+                self.merge_shared(&api, season);
+            }
             let d = self.get(season);
             let needs = |d: &SeasonData| -> [bool; 6] { std::array::from_fn(|i| d.per_tier[i] < target[i]) };
             if d.done || !needs(&d).iter().any(|n| *n) {
@@ -388,6 +460,7 @@ fn make_mut(this: &mut Arc<SeasonData>) -> &mut SeasonData {
             cursor: old.cursor,
             pass: old.pass,
             done: old.done,
+            shared: old.shared,
         });
     }
     Arc::get_mut(this).unwrap()

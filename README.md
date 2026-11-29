@@ -81,8 +81,12 @@ Everything comes from the public MCSR Ranked API (500 requests per 10 minutes, n
 Cards compares you with every ranked match of the season; this app collects a sample of
 ranked matches in the background using only spare requests (leaving up to 200 for lookups,
 fewer as the 10-minute limit window nears its reset so nothing goes to waste) and keeps it on
-disk. Each match is only downloaded once. A fresh install takes a while to build up a decent
-sample, so comparisons get better the longer it runs.
+disk. Each match is only downloaded once.
+
+So a fresh install doesn't have to start from nothing, it downloads a shared copy of the sample
+on first start (from the [comparison-data](https://github.com/urmamge/ranked-stats/releases/tag/comparison-data)
+release here, a few MB, no API requests) and collects the rest from there. I refresh that copy
+every so often with `scripts/upload-comparison-data.sh`.
 
 Outliers: a split counts as an outlier when it's slower than median + 3.5 × MAD (median
 absolute deviation, scaled ×1.4826). Medians aren't dragged around by the AFK splits they
@@ -96,8 +100,8 @@ Everything stays on your PC:
   `%LOCALAPPDATA%\ranked-stats` (match cache, saved players, skin heads)
 - Linux: `~/.local/share/ranked-stats` (all of it)
 
-The app only talks to the MCSR Ranked API, Mojang (skins, minotar.net as a backup) and, if an
-overlay uses one, Google Fonts. Your private key, if you add one, is only sent to MCSR Ranked.
+The app only talks to the MCSR Ranked API, Mojang (skins, minotar.net as a backup), GitHub (the
+shared comparison data) and, if an overlay uses one, Google Fonts. Your private key, if you add one, is only sent to MCSR Ranked.
 The overlay server only listens on `localhost`.
 
 To move to another PC (or from Windows to Linux), copy those folders across. The comparison

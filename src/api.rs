@@ -135,6 +135,24 @@ impl Api {
         unreachable!()
     }
 
+    /// Size of a file on GitHub (the shared comparison data), without downloading it.
+    /// None when it isn't there or GitHub can't be reached.
+    pub fn remote_size(&self, url: &str) -> Option<u64> {
+        let resp = self.agent.head(url).call().ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        resp.headers().get("content-length")?.to_str().ok()?.parse().ok()
+    }
+
+    pub fn download(&self, url: &str) -> Option<Vec<u8>> {
+        let mut resp = self.agent.get(url).call().ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        resp.body_mut().with_config().limit(64 << 20).read_to_vec().ok()
+    }
+
     fn get<T: DeserializeOwned>(&self, url: &str) -> Res<T> {
         serde_json::from_value(self.get_value(url)?).map_err(|e| format!("unexpected API data: {e}"))
     }

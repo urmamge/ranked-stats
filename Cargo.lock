@@ -2720,6 +2720,7 @@ dependencies = [
  "ab_glyph",
  "dirs",
  "eframe",
+ "flate2",
  "gtk",
  "image",
  "libc",
