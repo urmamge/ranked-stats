@@ -71,14 +71,17 @@ jobs:
           Categories=Game;Utility;
           StartupWMClass=ranked-stats
           DESKTOP
+          # two passes: the gtk plugin ignores --exclude-library, so its copies are removed before packing
           ./linuxdeploy-x86_64.AppImage --appdir AppDir \
             --executable target/release/ranked-stats \
             --desktop-file ranked-stats.desktop \
             --icon-file ranked-stats.png \
             --library /usr/lib/x86_64-linux-gnu/libayatana-appindicator3.so.1 \
+            --plugin gtk
+          rm -f AppDir/usr/lib/libxkbcommon* AppDir/usr/lib/libwayland-*
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
             --exclude-library 'libxkbcommon*' \
             --exclude-library 'libwayland-*' \
-            --plugin gtk \
             --output appimage
           ls -l dist
           ./dist/ranked-stats-x86_64.AppImage --appimage-extract >/dev/null
