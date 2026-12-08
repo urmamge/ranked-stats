@@ -143,15 +143,15 @@ jobs:
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
+          # rsign made the key (no password), and minisign itself asks for one with it
+          cargo install rsign2 --locked --quiet
           v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           pub=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update.rs)
           umask 077
           printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/key"
           for f in out/windows/ranked-stats.exe out/linux/ranked-stats-x86_64.AppImage out/linux/ranked-stats-linux-x64.tar.gz out/linux/ranked-stats-linux-x64; do
-            minisign -S -s "$RUNNER_TEMP/key" -m "$f" -t "ranked-stats $v $(basename "$f")" < /dev/null
-            minisign -V -P "$pub" -m "$f"
+            rsign sign -W -s "$RUNNER_TEMP/key" -t "ranked-stats $v $(basename "$f")" "$f" < /dev/null
+            rsign verify -P "$pub" "$f"
           done
           rm "$RUNNER_TEMP/key"
           mkdir signed
