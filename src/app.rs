@@ -18,6 +18,7 @@ use crate::theme;
 
 mod export_page;
 mod overlay_page;
+mod update_bar;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -202,6 +203,11 @@ pub struct App {
     /// its first frame whatever the builder said).
     hide_in: u8,
     ov: overlay_page::OverlayView,
+    updater: Arc<crate::update::Updater>,
+    /// The update banner's release notes are open.
+    update_notes: bool,
+    /// "When it next starts": no banner for a downloaded update until then.
+    update_hidden: bool,
     #[cfg(debug_assertions)]
     shots: Option<crate::selftest::Shots>,
 }
@@ -253,6 +259,12 @@ impl App {
         let engine = crate::overlay::engine::Engine::start(api.clone(), baseline.clone(), names.clone(), Default::default());
         crate::overlay::server::start(engine.clone(), settings.overlay_port);
         let tray = crate::tray::create(&cc.egui_ctx, names.clone());
+        let ctx = cc.egui_ctx.clone();
+        let updater = Arc::new(crate::update::Updater::new(move || ctx.request_repaint()));
+        {
+            let u = updater.clone();
+            std::thread::spawn(move || u.run());
+        }
         let mut app = App {
             _tray: tray,
             settings_error: None,
@@ -260,6 +272,9 @@ impl App {
             hide_in: if crate::tray::started_minimised() { 3 } else { 0 },
             engine,
             ov: overlay_page::OverlayView::default(),
+            updater,
+            update_notes: false,
+            update_hidden: false,
             api,
             names,
             heads: Heads::new(crate::config::cache_dir().join("heads2")),
@@ -693,6 +708,7 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
             .show(ui, |ui| self.top_bar(ui));
+        self.update_banner(ui);
         egui::Panel::bottom("status")
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 5)))
             .show(ui, |ui| self.status_bar(ui));
@@ -2618,6 +2634,8 @@ impl App {
                         }
                     });
                     ui.end_row();
+
+                    self.update_settings(ui, &mut draft);
 
                     ui.label("Overlay port");
                     ui.horizontal(|ui| {

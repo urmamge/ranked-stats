@@ -85,6 +85,15 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Closing the window keeps the app running in the tray (so overlays keep working).
     pub close_to_tray: bool,
+    /// Look for a new version on launch and once a day.
+    pub update_check: bool,
+    /// Download updates straight away and put them in the next time the app starts, instead
+    /// of asking first.
+    pub update_on_start: bool,
+    /// A version the player said to skip.
+    pub update_skip: String,
+    /// "Later": no update banner until then (unix seconds).
+    pub update_snooze: i64,
 }
 
 impl Default for Settings {
@@ -109,6 +118,10 @@ impl Default for Settings {
             ranked_dirs: vec![],
             start_with_windows: false,
             close_to_tray: true,
+            update_check: true,
+            update_on_start: false,
+            update_skip: String::new(),
+            update_snooze: 0,
         }
     }
 }
