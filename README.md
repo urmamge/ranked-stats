@@ -74,6 +74,14 @@ By hand: download the new version over the old one (same file name), or run the 
   matches too if you add your MCSR Ranked private key in Settings.
 - Search any player (autofill from every name the app has seen), favourites, and a default
   player that opens on start.
+- A yearly recap, from 3 to 24 December: a Recap button at the top of the sidebar plays your
+  year one slide at a time (matches, Elo, personal best, best and most improved split,
+  bastions, chokes, opponents, habits and a player type), then a Results page and a summary
+  card PNG to share. Public and private rooms each get their own. Private rooms use your
+  Private tab settings and compare you with your own start of the year, since there's no one
+  else to compare with. It's worked out from what's already downloaded: with your whole
+  history saved you get one from 5 matches, otherwise it needs 50 and says it's partial.
+  "Get the rest of the year" lists the missing matches without downloading each one.
 
 ![Splits page](assets/screenshots/splits.png)
 
