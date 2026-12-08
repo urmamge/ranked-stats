@@ -12,6 +12,7 @@ mod loader;
 mod model;
 mod names;
 mod platform;
+mod recap;
 mod overlay;
 #[cfg(debug_assertions)]
 mod selftest;
