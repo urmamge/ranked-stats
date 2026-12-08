@@ -4,6 +4,10 @@
 #
 # Run it from the Actions tab (Run workflow) to get the builds as artifacts without a release.
 # File names have no version in them, so "Start at login" keeps working after an update.
+#
+# Every file gets a minisign signature (.minisig) from the MINISIGN_KEY secret. The app checks
+# it against the public key in src/update.rs before installing an update, so the release is
+# only a draft until it's published, and drafts are never offered as updates.
 name: Release
 
 on:
@@ -47,6 +51,8 @@ jobs:
           cp scripts/install-linux.sh ranked-stats/install.sh
           cp LICENSE ranked-stats/
           tar czf dist/ranked-stats-linux-x64.tar.gz ranked-stats
+          # the bare binary is what tarball installs update themselves from
+          cp target/release/ranked-stats dist/ranked-stats-linux-x64
       # The tray library is loaded at runtime, so linuxdeploy can't see it: named by hand.
       # libxkbcommon and the Wayland libraries come from the user's system: 22.04's libxkbcommon
       # crashes on newer distros' compose files, and libwayland-client is never bundled anyway.
@@ -124,22 +130,60 @@ jobs:
           name: windows
           path: target/release/ranked-stats.exe
 
+  sign:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      # the trusted comment names the version and file, which the app checks too
+      - name: Sign
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          # rsign made the key (no password), and minisign itself asks for one with it
+          cargo install rsign2 --locked --quiet
+          v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          pub=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update.rs)
+          umask 077
+          printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/key"
+          for f in out/windows/ranked-stats.exe out/linux/ranked-stats-x86_64.AppImage out/linux/ranked-stats-linux-x64.tar.gz out/linux/ranked-stats-linux-x64; do
+            rsign sign -W -s "$RUNNER_TEMP/key" -t "ranked-stats $v $(basename "$f")" "$f" < /dev/null
+            rsign verify -P "$pub" "$f"
+          done
+          rm "$RUNNER_TEMP/key"
+          mkdir signed
+          cp out/windows/* out/linux/* signed/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: signed/*
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, windows]
+    needs: sign
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: signed
           path: out
       - name: Release notes
         run: |
           cat > notes.md <<'NOTES'
+          <!-- What's new goes here, before publishing. The app's update banner shows everything above the line. -->
+
+          ---
+
           | | Download |
           |---|---|
           | Windows | `ranked-stats.exe`: no installer, just run it |
           | Linux | `ranked-stats-x86_64.AppImage`: make it executable and run it |
           | Linux (installed) | `ranked-stats-linux-x64.tar.gz`: unpack and run `./install.sh` |
+
+          From 0.2.0 on, the app updates itself (Settings → Updates). `ranked-stats-linux-x64` is the bare binary installed copies update from, and the `.minisig` files are the signatures it checks.
 
           Windows may show a SmartScreen warning the first time, as the exe isn't signed: More info → Run anyway.
 
@@ -151,6 +195,8 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: notes.md
           files: |
-            out/windows/ranked-stats.exe
-            out/linux/ranked-stats-x86_64.AppImage
-            out/linux/ranked-stats-linux-x64.tar.gz
+            out/ranked-stats.exe
+            out/ranked-stats-x86_64.AppImage
+            out/ranked-stats-linux-x64.tar.gz
+            out/ranked-stats-linux-x64
+            out/*.minisig
