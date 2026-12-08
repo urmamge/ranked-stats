@@ -181,6 +181,96 @@ fn walk(
     }
 }
 
+/// Brings a saved match list up to date and back to `since`: new matches first (until one
+/// that's already saved), then older ones if the saved list doesn't reach back that far.
+#[allow(clippy::too_many_arguments)]
+fn update_list(
+    api: &Api,
+    cache: &mut PlayerCache,
+    name: &str,
+    since: i64,
+    season_only: Option<u32>,
+    current_season: Option<u32>,
+    ctl: &Control,
+    progress: &dyn Fn(usize),
+) -> Res<()> {
+    let mut pages = 0;
+    let known: HashSet<u64> = cache.summaries.iter().map(|m| m.id).collect();
+    // How far back a list is complete after a walk that ended like this.
+    let complete = |end: End, listed: &[Match], fallback: i64| match end {
+        End::RanOut => 0,
+        End::Stopped => fallback,
+        End::Cut => listed.iter().map(|m| m.date).min().unwrap_or(i64::MAX),
+    };
+    // newest first, until a saved match or the start of the period
+    let hit_known = std::cell::Cell::new(false);
+    let (new, end) = walk(
+        api,
+        name,
+        None,
+        None,
+        current_season,
+        &mut pages,
+        ctl,
+        &|m| {
+            if known.contains(&m.id) {
+                hit_known.set(true);
+                return true;
+            }
+            m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s))
+        },
+        progress,
+    )?;
+    if !hit_known.get() {
+        // didn't join up with the saved list, so only the new part is known complete
+        cache.complete_since = complete(end, &new, since);
+    }
+    let mut summaries = new;
+    summaries.extend(std::mem::take(&mut cache.summaries));
+    // older than the saved list, if the period reaches further back
+    if cache.complete_since > since
+        && let Some(oldest) = summaries.iter().min_by_key(|m| m.id).cloned()
+    {
+        let base = summaries.len();
+        let (older, end) = walk(
+            api,
+            name,
+            oldest.season,
+            Some(oldest.id),
+            current_season,
+            &mut pages,
+            ctl,
+            &|m| m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s)),
+            &|n| progress(base + n),
+        )?;
+        cache.complete_since = complete(end, &older, since).min(cache.complete_since);
+        summaries.extend(older);
+    }
+    summaries.sort_by(|a, b| b.id.cmp(&a.id));
+    summaries.dedup_by_key(|m| m.id);
+    cache.summaries = summaries;
+    Ok(())
+}
+
+/// What's saved for a player: profile, match list (newest first, no timelines) and how far
+/// back the list is complete (0 = their whole history).
+pub fn saved_list(dir: &std::path::Path, name: &str) -> Option<(Profile, Vec<Match>, i64)> {
+    let c = PlayerCache::load(dir, name)?;
+    Some((c.profile?, c.summaries, c.complete_since))
+}
+
+/// Extends a player's saved match list back to `since`: list pages only (100 matches each),
+/// no match details.
+pub fn list_back_to(api: &Api, dir: &std::path::Path, name: &str, since: i64, current_season: Option<u32>, ctl: &Control, progress: &dyn Fn(usize)) -> Res<()> {
+    let mut cache = PlayerCache::load(dir, name).unwrap_or_default();
+    if cache.profile.is_none() {
+        cache.profile = Some(api.profile(name)?);
+    }
+    update_list(api, &mut cache, name, since, None, current_season, ctl, progress)?;
+    cache.save(dir, name);
+    Ok(())
+}
+
 pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake: impl Fn() + Send + 'static) -> PlayerHandle {
     let data = Arc::new(Mutex::new(PlayerData { name: args.name.clone(), ..Default::default() }));
     let ctl = Arc::new(Control::default());
@@ -312,64 +402,9 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
                     }
                 }
             }
-            let mut pages = 0;
             let progress = |n: usize| set(&|d| d.progress = Some(format!("Listing matches… {n}")));
-            let known: HashSet<u64> = cache.summaries.iter().map(|m| m.id).collect();
-            let since = args.since;
-            // How far back a list is complete after a walk that ended like this.
-            let complete = |end: End, listed: &[Match], fallback: i64| match end {
-                End::RanOut => 0,
-                End::Stopped => fallback,
-                End::Cut => listed.iter().map(|m| m.date).min().unwrap_or(i64::MAX),
-            };
-            // newest first, until a saved match or the start of the period
-            let hit_known = std::cell::Cell::new(false);
-            let (new, end) = walk(
-                &api,
-                &args.name,
-                None,
-                None,
-                args.current_season,
-                &mut pages,
-                &ctl,
-                &|m| {
-                    if known.contains(&m.id) {
-                        hit_known.set(true);
-                        return true;
-                    }
-                    m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s))
-                },
-                &progress,
-            )?;
-            if !hit_known.get() {
-                // didn't join up with the saved list, so only the new part is known complete
-                cache.complete_since = complete(end, &new, since);
-            }
-            let mut summaries = new;
-            summaries.extend(std::mem::take(&mut cache.summaries));
-            // older than the saved list, if the period reaches further back
-            if cache.complete_since > since
-                && let Some(oldest) = summaries.iter().min_by_key(|m| m.id).cloned()
-            {
-                let base = summaries.len();
-                let (older, end) = walk(
-                    &api,
-                    &args.name,
-                    oldest.season,
-                    Some(oldest.id),
-                    args.current_season,
-                    &mut pages,
-                    &ctl,
-                    &|m| m.date < since || season_only.is_some_and(|s| m.season.is_some_and(|ms| ms < s)),
-                    &|n| progress(base + n),
-                )?;
-                cache.complete_since = complete(end, &older, since).min(cache.complete_since);
-                summaries.extend(older);
-            }
-            summaries.sort_by(|a, b| b.id.cmp(&a.id));
-            summaries.dedup_by_key(|m| m.id);
-            args.names.add_matches(summaries.iter().take(300));
-            cache.summaries = summaries;
+            update_list(&api, &mut cache, &args.name, args.since, season_only, args.current_season, &ctl, &progress)?;
+            args.names.add_matches(cache.summaries.iter().take(300));
             cache.save(dir, &args.name);
             if !profile.nickname.eq_ignore_ascii_case(&args.name) {
                 cache.save(dir, &profile.nickname);
