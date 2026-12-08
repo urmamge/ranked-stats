@@ -38,8 +38,15 @@ only shows with the AppIndicator extension.
 
 ### Updating
 
-Download the new version over the old one (same file name), or run the new `install.sh`. Your
-settings and saved data are kept.
+From 0.2.0 the app updates itself. It checks GitHub when it starts and once a day, and shows a bar
+at the top when there's a new version: Update now downloads it, and it goes in when you restart.
+In Settings → Updates you can check by hand, turn the checks off, or have updates download
+straight away and go in the next time the app starts. Downloads are checked against a signature before anything's
+replaced. If the app was installed under `/usr` (a package manager), it only says there's an
+update.
+
+By hand: download the new version over the old one (same file name), or run the new
+`install.sh`. Your settings and saved data are kept either way.
 
 ## What it shows
 
@@ -101,7 +108,7 @@ Everything stays on your PC:
 - Linux: `~/.local/share/ranked-stats` (all of it)
 
 The app only talks to the MCSR Ranked API, Mojang (skins, minotar.net as a backup), GitHub (the
-shared comparison data) and, if an overlay uses one, Google Fonts. Your private key, if you add
+shared comparison data and update checks) and, if an overlay uses one, Google Fonts. Your private key, if you add
 one, is only sent to MCSR Ranked. The overlay server only listens on `localhost`.
 
 To move to another PC (or from Windows to Linux), copy those folders across. The comparison
