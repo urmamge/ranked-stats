@@ -19,6 +19,7 @@ mod splits;
 mod stats;
 mod theme;
 mod tray;
+mod update;
 
 use eframe::egui;
 
@@ -40,10 +41,16 @@ fn main() -> eframe::Result {
         // Safe: nothing else is running yet. Set RS_WAYLAND=1 to stay on Wayland.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
+    let port = config::Settings::load().overlay_port;
+    update::wait_for_old(port);
     // one copy at a time: a second one just brings the first back
-    if tray::already_running(config::Settings::load().overlay_port) {
+    if tray::already_running(port) {
         return Ok(());
     }
+    if update::install_waiting() {
+        return Ok(());
+    }
+    update::clean_up();
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
