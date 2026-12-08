@@ -18,6 +18,7 @@ use crate::theme;
 
 mod export_page;
 mod overlay_page;
+mod recap_page;
 mod update_bar;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +34,10 @@ enum Page {
     Export,
     /// An OBS overlay, by id.
     Overlay(u32),
+    /// The yearly recap: picking public or private, the story, and everything on one page.
+    Recap,
+    RecapStory,
+    RecapResults,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -208,6 +213,7 @@ pub struct App {
     update_notes: bool,
     /// "When it next starts": no banner for a downloaded update until then.
     update_hidden: bool,
+    recap: recap_page::RecapView,
     #[cfg(debug_assertions)]
     shots: Option<crate::selftest::Shots>,
 }
@@ -275,6 +281,7 @@ impl App {
             updater,
             update_notes: false,
             update_hidden: false,
+            recap: recap_page::RecapView::default(),
             api,
             names,
             heads: Heads::new(crate::config::cache_dir().join("heads2")),
@@ -718,12 +725,17 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(12)))
             // scrolls when the window is too short for every page
             .show(ui, |ui| egui::ScrollArea::vertical().id_salt("nav-scroll").auto_shrink([false, false]).show(ui, |ui| self.nav(ui)));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(18)))
-            .show(ui, |ui| {
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| self.page(ui));
-            });
+        if self.page == Page::RecapStory {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.recap_story(ui));
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(18)))
+                .show(ui, |ui| {
+                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| self.page(ui));
+                });
+        }
         self.settings_window(&ctx);
+        self.recap_card_window(&ctx);
         self.confirm_dialog(&ctx);
         self.keep_season(&ctx);
     }
@@ -944,6 +956,7 @@ impl App {
                 Page::Race => fetched(self.race.as_ref().map(|l| l.1.lock().unwrap().is_some())),
                 Page::Live => fetched(self.live.as_ref().map(|l| l.lock().unwrap().is_some())),
                 Page::Overlay(id) => self.engine.out.lock().unwrap().get(&id).is_some_and(|p| !p.name.is_empty()),
+                Page::Recap | Page::RecapStory | Page::RecapResults => self.recap_ready(),
                 _ => true,
             };
         if let Some(log) = std::env::var_os("RS_SHOT_LOG") {
@@ -987,8 +1000,15 @@ impl App {
                     "live" => Page::Live,
                     p if p.starts_with("export") => Page::Export,
                     p if p.starts_with("overlay") => Page::Overlay(self.settings.overlays.first().map(|o| o.id).unwrap_or(1)),
+                    "recap" => Page::Recap,
+                    p if p.starts_with("recap-story-") => Page::RecapStory,
+                    "recap-results" | "recap-cards" => Page::RecapResults,
                     _ => Page::Overview,
                 };
+                if page.starts_with("recap-") {
+                    let slide = page.strip_prefix("recap-story-").and_then(|n| n.parse().ok());
+                    self.recap_shot(ctx, if mode == "private" { crate::recap::Kind::Private } else { crate::recap::Kind::Public }, slide, page == "recap-cards");
+                }
                 if let Some(f) = page.strip_prefix("export-") {
                     self.settings.export.format = match f {
                         "pdf" => crate::export::Format::Pdf,
@@ -1435,6 +1455,7 @@ impl App {
                 *page = p;
             }
         };
+        self.recap_nav(ui, true);
         ui.label(RichText::new("PLAYER").size(11.0).color(theme::DIM));
         item(ui, &mut self.page, Page::Overview, "Overview");
         item(ui, &mut self.page, Page::Splits, "Splits");
@@ -1456,6 +1477,7 @@ impl App {
         if add.on_hover_text("A small OBS browser source showing your splits or stats").clicked() {
             self.add_overlay();
         }
+        self.recap_nav(ui, false);
     }
 
     fn page(&mut self, ui: &mut Ui) {
@@ -1464,6 +1486,8 @@ impl App {
             Page::Race => return self.race_page(ui),
             Page::Live => return self.live_page(ui),
             Page::Overlay(id) => return self.overlay_page(ui, id),
+            Page::Recap | Page::RecapStory => return self.recap_page(ui),
+            Page::RecapResults => return self.recap_results(ui),
             _ => {}
         }
         let Some(p) = self.player.as_ref().map(|p| p.data.clone()) else {

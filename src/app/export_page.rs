@@ -337,7 +337,7 @@ impl App {
         doc
     }
 
-    fn fonts(&mut self) -> Option<Arc<export::Fonts>> {
+    pub(super) fn fonts(&mut self) -> Option<Arc<export::Fonts>> {
         self.export.fonts.get_or_insert_with(|| export::Fonts::load().map(Arc::new)).clone()
     }
 
@@ -576,11 +576,11 @@ fn pick<'a>(rows: &'a [Row], on: &[bool]) -> Vec<&'a Row> {
     rows.iter().enumerate().filter(|(i, _)| on.get(*i).copied().unwrap_or(true)).map(|(_, r)| r).collect()
 }
 
-fn export_dir() -> PathBuf {
+pub(super) fn export_dir() -> PathBuf {
     dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")).join("Ranked Stats exports")
 }
 
-fn safe(name: &str) -> String {
+pub(super) fn safe(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
 }
 
