@@ -43,10 +43,10 @@ pub fn pct1(f: f64) -> String {
     format!("{:.1}%", f * 100.0)
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+pub const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// (year, month 1-12, day, hour, minute) in local time.
-fn local(unix: i64) -> (i64, u32, u32, u32, u32) {
+pub fn local(unix: i64) -> (i64, u32, u32, u32, u32) {
     let unix = unix + offset_secs(unix);
     let days = unix.div_euclid(86400);
     let secs = unix.rem_euclid(86400);
@@ -62,6 +62,23 @@ fn local(unix: i64) -> (i64, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d, (secs / 3600) as u32, ((secs / 60) % 60) as u32)
+}
+
+/// Unix time of local midnight on 1 January.
+pub fn year_start(year: i64) -> i64 {
+    // Howard Hinnant's days_from_civil, for 1 January
+    let y = year - 1;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + 306;
+    let utc = (era * 146097 + doe - 719468) * 86400;
+    utc - offset_secs(utc)
+}
+
+/// 0 = Monday, in local time.
+pub fn weekday(unix: i64) -> usize {
+    // 1 January 1970 was a Thursday
+    ((unix + offset_secs(unix)).div_euclid(86400) + 3).rem_euclid(7) as usize
 }
 
 #[cfg(windows)]
@@ -167,6 +184,16 @@ mod tests {
         assert_eq!(delta(-4200.0), "-4.2s");
         assert_eq!(delta(75_000.0), "+1:15.0");
         assert_eq!(pct_signed(0.123), "+12%");
+    }
+    #[test]
+    fn year_starts() {
+        for y in [1999, 2024, 2026, 2027] {
+            let t = year_start(y);
+            assert_eq!(local(t), (y, 1, 1, 0, 0));
+            assert_eq!(local(t - 1).0, y - 1);
+        }
+        // 1 January 2026 was a Thursday
+        assert_eq!(weekday(year_start(2026) + 3600), 3);
     }
     #[test]
     fn dates() {

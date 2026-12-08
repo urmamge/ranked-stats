@@ -94,6 +94,8 @@ pub struct Settings {
     pub update_skip: String,
     /// "Later": no update banner until then (unix seconds).
     pub update_snooze: i64,
+    /// Recaps watched, as "<player>:<year>:<public|private>".
+    pub recap_seen: Vec<String>,
 }
 
 impl Default for Settings {
@@ -122,6 +124,7 @@ impl Default for Settings {
             update_on_start: false,
             update_skip: String::new(),
             update_snooze: 0,
+            recap_seen: vec![],
         }
     }
 }
