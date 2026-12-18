@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,10 +145,17 @@ pub fn cache_dir() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(data_dir().join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Settings::load_from(&data_dir().join("settings.json"))
+    }
+
+    /// A file that can't be read is kept as settings.json.broken, so saving the defaults over
+    /// it doesn't lose the overlays and private key in it.
+    fn load_from(file: &Path) -> Settings {
+        let Ok(text) = std::fs::read_to_string(file) else { return Settings::default() };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(file, file.with_extension("json.broken"));
+            Settings::default()
+        })
     }
 
     pub fn save(&self) {
@@ -159,7 +166,62 @@ impl Settings {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).ok();
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(dir.join("settings.json"), text);
+            // written next to it first, so a crash can't leave half a file
+            let tmp = dir.join("settings.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, dir.join("settings.json"));
+            }
         }
+    }
+
+    /// What the Settings window changed, on top of whatever else changed while it was open
+    /// (overlays, favourites, ...).
+    pub fn with_edits(&self, draft: Settings) -> Settings {
+        Settings {
+            default_player: draft.default_player,
+            private_key: draft.private_key,
+            start_with_windows: draft.start_with_windows,
+            close_to_tray: draft.close_to_tray,
+            update_check: draft.update_check,
+            update_on_start: draft.update_on_start,
+            overlay_port: draft.overlay_port,
+            ranked_dirs: draft.ranked_dirs,
+            include_casual: draft.include_casual,
+            public_rules: draft.public_rules,
+            private_rules: draft.private_rules,
+            compare_tier: draft.compare_tier,
+            compare_season: draft.compare_season,
+            sample_mine: draft.sample_mine,
+            sample_ranks: draft.sample_ranks,
+            ..self.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_settings_are_kept() {
+        let dir = std::env::temp_dir().join(format!("rs-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, "{\"private_key\": \"abc").unwrap();
+        assert_eq!(Settings::load_from(&file), Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.broken")).unwrap(), "{\"private_key\": \"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_window_keeps_other_changes() {
+        let mut now = Settings::default();
+        let mut draft = now.clone();
+        draft.default_player = "someone".into();
+        now.favourites.push(Favourite { name: "a".into(), uuid: "b".into() });
+        now.overlays.push(crate::overlay::OverlayConfig::default());
+        let saved = now.with_edits(draft);
+        assert_eq!(saved.default_player, "someone");
+        assert_eq!((saved.favourites.len(), saved.overlays.len()), (1, 1));
     }
 }

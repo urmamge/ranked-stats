@@ -1074,6 +1074,9 @@ impl App {
                     && ui.small_button("Make default").on_hover_text("Open this player when the app starts").clicked()
                 {
                     self.settings.default_player = name.clone();
+                    if let Some(d) = &mut self.draft {
+                        d.default_player = name.clone();
+                    }
                     self.settings.save();
                 }
                 let fav = self.settings.favourites.iter().position(|f| f.uuid == uuid);
@@ -1708,6 +1711,9 @@ impl App {
         if let Some(t) = pick_tier {
             if self.settings.compare_tier != t {
                 self.settings.compare_tier = t;
+                if let Some(d) = &mut self.draft {
+                    d.compare_tier = t;
+                }
                 self.settings.save();
             }
             choose = Some(None);
@@ -2667,7 +2673,7 @@ impl App {
                     ui.label("Overlay port");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut draft.overlay_port).range(1024..=65535));
-                        ui.label(RichText::new("Restart the app after changing it").size(12.0).color(theme::DIM));
+                        ui.label(RichText::new("Update the URLs in OBS after changing it").size(12.0).color(theme::DIM));
                     });
                     ui.end_row();
 
@@ -2773,7 +2779,10 @@ impl App {
                 self.settings_error = Some(format!("Couldn't change starting with Windows: {e}"));
             }
             let reload = draft.include_casual != self.settings.include_casual;
-            self.settings = draft;
+            if draft.overlay_port != self.settings.overlay_port {
+                crate::overlay::server::start(self.engine.clone(), draft.overlay_port);
+            }
+            self.settings = self.settings.with_edits(draft);
             self.settings.save();
             self.analysis = None;
             if reload {
