@@ -20,6 +20,9 @@ tray-icon = { version = "0.25", default-features = false, features = ["libappind
 ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
+# Direct3D, for PCs without OpenGL 2 (see main)
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux: GTK main loop for the tray icon, local time zone and /proc details from libc,

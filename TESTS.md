@@ -383,6 +383,11 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 
 **Expected:** no console window flashes up.
 
+### win-no-opengl
+**Steps:** run it on a machine with only the Microsoft Basic Display Adapter (a virtual machine will do).
+
+**Expected:** it opens and works like anywhere else, drawn with Direct3D.
+
 ### win-odd-path
 **Steps:** run the exe from `C:\Users\tester\Desktop\Játék mappa`, and turn on start at login.
 

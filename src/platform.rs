@@ -87,6 +87,14 @@ fn file_uri(file: &Path) -> String {
     s
 }
 
+/// For when there's no window to show an error in.
+#[cfg(windows)]
+pub fn error_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Ranked Stats").as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
 #[derive(Clone, Copy)]
 pub enum Font {
     Regular,
