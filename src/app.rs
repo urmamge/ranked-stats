@@ -675,7 +675,10 @@ impl eframe::App for App {
         if self.hide_in > 0 {
             self.hide_in -= 1;
             if self.hide_in == 0 {
-                crate::tray::hide();
+                // without a tray icon there'd be no way to bring it back
+                if self._tray.is_some() {
+                    crate::tray::hide();
+                }
             } else {
                 ctx.request_repaint();
             }
