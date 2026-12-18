@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::model::*;
 
 const BASE: &str = "https://api.mcsrranked.com";
-const UA: &str = "RankedStats/0.1 (personal stats viewer)";
+pub const UA: &str = concat!("RankedStats/", env!("CARGO_PKG_VERSION"), " (personal stats viewer)");
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -158,6 +158,10 @@ impl Api {
     }
 
     pub fn profile(&self, name: &str) -> Res<Profile> {
+        // enc() would drop the odd characters and look up somebody else
+        if name.is_empty() || enc(name) != name {
+            return Err("No player with that name".into());
+        }
         self.get(&format!("{BASE}/users/{}", enc(name)))
     }
 
