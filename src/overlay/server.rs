@@ -9,15 +9,23 @@ use std::time::Duration;
 
 use super::engine::Engine;
 
+/// Changing the port in Settings starts a second one. The old port keeps working until the app
+/// is closed.
 pub fn start(engine: Arc<Engine>, port: u16) {
     std::thread::spawn(move || {
+        // changed back to a port it's still listening on
+        if engine.ports.lock().unwrap().contains(&port) {
+            engine.status.lock().unwrap().server = Some(Ok(port));
+            return;
+        }
         let listener = match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => {
+                engine.ports.lock().unwrap().push(port);
                 engine.status.lock().unwrap().server = Some(Ok(port));
                 l
             }
             Err(e) => {
-                engine.status.lock().unwrap().server = Some(Err(format!("Couldn't use port {port} ({e}). Change it in Settings and restart the app.")));
+                engine.status.lock().unwrap().server = Some(Err(format!("Couldn't use port {port} ({e}). Pick another one in Settings.")));
                 return;
             }
         };

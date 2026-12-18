@@ -123,6 +123,8 @@ pub struct Engine {
     pub heads_dir: PathBuf,
     /// Size each overlay page measured itself at in OBS (px, size setting included).
     pub measured: Mutex<HashMap<u32, (u32, u32)>>,
+    /// Ports the web server is listening on.
+    pub ports: Mutex<Vec<u16>>,
 }
 
 /// One player's live match as far as it's known.
@@ -213,7 +215,7 @@ fn live_splits(events: &[(u64, String)]) -> (Vec<(SplitKind, u64)>, Option<(Spli
 impl Engine {
     pub fn start(api: Arc<Api>, baseline: Arc<Baseline>, names: Arc<Names>, cfg: EngineCfg) -> Arc<Engine> {
         let heads_dir = crate::config::cache_dir().join("heads2");
-        let e = Arc::new(Engine { cfg: Mutex::new(cfg), out: Mutex::new(HashMap::new()), status: Mutex::new(Status::default()), heads_dir, measured: Mutex::new(HashMap::new()) });
+        let e = Arc::new(Engine { cfg: Mutex::new(cfg), out: Mutex::new(HashMap::new()), status: Mutex::new(Status::default()), heads_dir, measured: Mutex::new(HashMap::new()), ports: Mutex::new(vec![]) });
         let me = e.clone();
         std::thread::spawn(move || me.run(api, baseline, names));
         e
@@ -230,6 +232,7 @@ impl Engine {
         let mut public_polled: Option<Instant> = None;
         let mut bases: HashMap<(String, Span, Source, Compare), (Instant, usize, Base)> = HashMap::new();
         let mut skins: HashMap<String, (Instant, Vec<[u8; 3]>)> = HashMap::new();
+        let mut key_for = String::new();
         let mut rank_refs: HashMap<(u32, Option<Tier>, Rules), (Instant, [Option<u64>; 7])> = HashMap::new();
         loop {
             let cfg = self.cfg.lock().unwrap().clone();
@@ -305,6 +308,13 @@ impl Engine {
 
             // Live matches, for players with live parts on an overlay that can show now.
             let key = cfg.key.trim().to_string();
+            if key != key_for {
+                // a new key gets its own try, whatever happened to the last one
+                key_for = key.clone();
+                let mut s = self.status.lock().unwrap();
+                s.key_ok = None;
+                s.key_error = None;
+            }
             let budget_low = |min: u32| api.budget().is_some_and(|b| b.remaining < min);
             let mut want_public = false;
             let mut live_msgs: HashMap<String, String> = HashMap::new();
@@ -426,6 +436,12 @@ impl Engine {
             for o in &cfg.overlays {
                 let name = player_of(o);
                 let lname = name.to_lowercase();
+                if lname.trim().is_empty() {
+                    let mut p = build(o, &Base::default(), &LiveState::default(), palette::scheme(o.colours, &[]), ranked_open, false);
+                    p.note = "No player yet: pick one above, or set a default player in Settings".into();
+                    out.insert(o.id, p);
+                    continue;
+                }
                 let Some(load) = loads.get(&(lname.clone(), o.span)) else { continue };
                 let rules = if o.source == Source::Private { cfg.private_rules } else { cfg.public_rules }.unwrap_or(Rules { exclude_deaths: false, drop_outliers: false });
                 let bkey = (lname.clone(), o.span, o.source, o.compare);
@@ -466,7 +482,13 @@ impl Engine {
                 };
                 let live = lives.get(&lname).cloned().unwrap_or_default();
                 let has_head = o.head && !b.uuid.is_empty() && self.heads_dir.join(format!("{}.png", b.uuid)).exists();
-                out.insert(o.id, build(o, &b, &live, palette::scheme(o.colours, &skin), ranked_open, has_head));
+                let mut p = build(o, &b, &live, palette::scheme(o.colours, &skin), ranked_open, has_head);
+                if b.uuid.is_empty()
+                    && let Some(e) = load.handle.data.lock().unwrap().error.clone()
+                {
+                    p.note = e;
+                }
+                out.insert(o.id, p);
             }
             *self.out.lock().unwrap() = out;
             std::thread::sleep(Duration::from_millis(1000));
@@ -709,7 +731,13 @@ fn build(o: &OverlayConfig, b: &Base, live: &LiveState, sc: Scheme, ranked_open:
         Layout::List => p.rows.is_empty(),
         _ => p.cells.is_empty(),
     };
-    if o.only_ranked && !ranked_open {
+    if b.uuid.is_empty() {
+        // nothing but dashes until there's a player
+        p.visible = false;
+        p.cells.clear();
+        p.rows.clear();
+        p.note = "Loading the player…".into();
+    } else if o.only_ranked && !ranked_open {
         p.visible = false;
         p.note = "Hidden: MCSR Ranked isn't open".into();
     } else if o.idle == Idle::Hide && !live.running && o.has_live() {
@@ -717,7 +745,7 @@ fn build(o: &OverlayConfig, b: &Base, live: &LiveState, sc: Scheme, ranked_open:
         p.note = "Hidden between matches".into();
     } else if empty {
         p.visible = false;
-        p.note = if b.uuid.is_empty() { "Loading the player…".into() } else { "Nothing to show yet".into() };
+        p.note = "Nothing to show yet".into();
     }
     p
 }
@@ -776,6 +804,13 @@ mod tests {
         assert!(p.visible);
         assert_eq!(p.cells[0].label, "AVG FINISH");
         assert_eq!(p.cells[1].label, "PB");
+    }
+
+    #[test]
+    fn hidden_without_a_player() {
+        let o = OverlayConfig { only_ranked: false, ..Default::default() };
+        let p = build(&o, &Base::default(), &LiveState::default(), palette::default_scheme(), false, false);
+        assert!(!p.visible && p.cells.is_empty());
     }
 
     #[test]
