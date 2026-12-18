@@ -39,6 +39,9 @@ fn main() -> eframe::Result {
     // minimise, leaving it in the taskbar). Under XWayland hiding works, so use X11.
     #[cfg(target_os = "linux")]
     if std::env::var_os("RS_WAYLAND").is_none() {
+        if let Some(w) = std::env::var_os("WAYLAND_DISPLAY") {
+            let _ = platform::WAYLAND.set(w);
+        }
         // Safe: nothing else is running yet. Set RS_WAYLAND=1 to stay on Wayland.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
