@@ -15,7 +15,9 @@ pub fn open(target: impl AsRef<std::ffi::OsStr>) {
 pub fn show_in_folder(file: &Path) {
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer").arg(format!("/select,{}", file.display())).spawn();
+        use std::os::windows::process::CommandExt;
+        // only the path in quotes: with the whole argument quoted, Explorer opens Documents
+        let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
     }
     #[cfg(not(windows))]
     {
