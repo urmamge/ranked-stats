@@ -192,7 +192,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 **Expected:** the numbers change both ways.
 
 ### compare-player
-**Steps:** press +, pick someone and wait for them to load.
+**Steps:** on Overview, press + and pick someone whose matches have never been downloaded. Do it again from Splits and from Export with another player.
 
 **Expected:** You and them side by side on Overview, Splits and Graphs.
 

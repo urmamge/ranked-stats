@@ -1813,17 +1813,7 @@ impl App {
     }
 
     fn misc_stats(&self, misc: &stats::Misc, ms: &[&MyMatch]) -> Vec<Stat> {
-        let mut items = vec![st("Choke rate", fmt::pct1(misc.choke_rate), Some(misc.choke_rate), -1, "Matches with a real death or a seed reset (death resets don't count)")];
-        if self.mode == Mode::Public {
-            items.push(st("Resilience", fmt::pct1(misc.resilience), Some(misc.resilience), 1, "Of matches with a death or reset, how many were still won"));
-            items.push(st("Momentum", format!("{:+.3}", misc.momentum), None, 0, "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: bouncing back."));
-            let opp: Vec<i32> = ms.iter().flat_map(|m| m.opps.iter().filter_map(|(u, _)| m.m.change_for(u).and_then(|c| c.elo))).collect();
-            if !opp.is_empty() {
-                let a = opp.iter().sum::<i32>() / opp.len() as i32;
-                items.push(st("Avg opponent Elo", a.to_string(), Some(a as f64), 0, ""));
-            }
-        }
-        items
+        misc_list(self.mode, misc, ms)
     }
 
     /// One stat section: a grid on its own, or You | Them rows when comparing with a player.
@@ -3043,5 +3033,30 @@ fn explain(ui: &mut Ui, mode: Mode, rules: Rules, vs_player: bool) {
     }
     for l in lines {
         ui.label(RichText::new(l).size(12.5).color(theme::DIM));
+    }
+}
+
+/// The same rows with or without matches: two players' lists are shown side by side.
+fn misc_list(mode: Mode, misc: &stats::Misc, ms: &[&MyMatch]) -> Vec<Stat> {
+    let mut items = vec![st("Choke rate", fmt::pct1(misc.choke_rate), Some(misc.choke_rate), -1, "Matches with a real death or a seed reset (death resets don't count)")];
+    if mode == Mode::Public {
+        items.push(st("Resilience", fmt::pct1(misc.resilience), Some(misc.resilience), 1, "Of matches with a death or reset, how many were still won"));
+        items.push(st("Momentum", format!("{:+.3}", misc.momentum), None, 0, "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: bouncing back."));
+        let opp: Vec<i32> = ms.iter().flat_map(|m| m.opps.iter().filter_map(|(u, _)| m.m.change_for(u).and_then(|c| c.elo))).collect();
+        let avg = (!opp.is_empty()).then(|| opp.iter().sum::<i32>() / opp.len() as i32);
+        items.push(st("Avg opponent Elo", opt(avg, |a| a.to_string()), avg.map(|a| a as f64), 0, ""));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misc_rows_without_matches() {
+        let rows = misc_list(Mode::Public, &stats::Misc::default(), &[]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].text, "–");
     }
 }
