@@ -155,7 +155,10 @@ Debug builds can screenshot their own pages: `RS_SHOTS=overview:public,splits:pr
 RS_SHOT_DIR=<dir> target/debug/ranked-stats`. `src/selftest.rs` and the `RS_*` checks in
 `src/app.rs` have the other options.
 
-Releases: bump the version in `Cargo.toml`, then `git tag v0.1.0 && git push origin v0.1.0`.
+`cargo test` covers the stats and the updater. [TESTS.md](TESTS.md) is the list of things to check
+by hand on both systems before a release.
+
+Releases: bump the version in `Cargo.toml`, then `git tag v1.0.0 && git push origin v1.0.0`.
 The Release workflow builds everything into a draft release to check and publish.
 
 If you want to fix something or add a feature, open an issue or a pull request.

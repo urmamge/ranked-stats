@@ -41,7 +41,7 @@ impl Heads {
                     .build(),
             )
             .timeout_global(Some(Duration::from_secs(10)))
-            .user_agent("RankedStats/0.1 (personal stats viewer)")
+            .user_agent(crate::api::UA)
             .build()
             .into();
         Heads { dir, states: HashMap::new(), tx, rx, agent }

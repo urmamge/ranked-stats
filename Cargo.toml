@@ -1,6 +1,6 @@
 [package]
 name = "ranked-stats"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "MCSR Ranked stats, private rooms included"
 license = "MIT"
@@ -20,7 +20,10 @@ tray-icon = { version = "0.25", default-features = false, features = ["libappind
 ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# Direct3D, for PCs without OpenGL 2 (see main)
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com"] }
 
 # Linux: GTK main loop for the tray icon, local time zone and /proc details from libc,
 # and winit's Wayland/X11 backends (left out above with the default features).

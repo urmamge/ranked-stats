@@ -326,7 +326,11 @@ fn swap(target: &Path) -> Result<(), String> {
 fn start(target: &Path) -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != UPDATED_ARG).collect();
     args.push(UPDATED_ARG.into());
-    std::process::Command::new(target).args(args).spawn().map_err(|e| format!("couldn't start the new version ({e})"))?;
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new(target);
+    #[cfg(not(windows))]
+    let mut cmd = crate::platform::system_command(target);
+    cmd.args(args).spawn().map_err(|e| format!("couldn't start the new version ({e})"))?;
     Ok(())
 }
 

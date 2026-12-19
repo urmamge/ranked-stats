@@ -572,46 +572,49 @@ impl App {
             }
             "list" => {
                 egui::Frame::new().fill(bg).corner_radius(CornerRadius::same((16.0 * k) as u8)).inner_margin(Margin::same((10.0 * k) as i8)).show(ui, |ui| {
-                    ui.set_width(220.0 * k);
-                    ui.spacing_mut().item_spacing = vec2(7.0 * k, 3.0 * k);
-                    ui.horizontal(|ui| {
-                        if show_head {
-                            self.heads.show(ui, &p.uuid, 24.0 * t);
-                        }
-                        ui.label(RichText::new(&p.name).font(theme::bold(15.0 * t)).color(css(&sc.text)));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(&p.span).size(11.0 * t).color(css(&sc.dim)));
-                        });
-                    });
-                    for r in &p.rows {
-                        let fill = if r.current { css(&sc.hi) } else { Color32::TRANSPARENT };
-                        egui::Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric((6.0 * k) as i8, (2.0 * k) as i8)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if !r.dot.is_empty() {
-                                    let (rect, _) = ui.allocate_exact_size(vec2(6.0 * k, 6.0 * k), Sense::hover());
-                                    ui.painter().circle_filled(rect.center(), 3.0 * k, css(&r.dot));
-                                }
-                                let nc = if r.name_colour.is_empty() { css(&sc.dim) } else { css(&r.name_colour) };
-                                let name = RichText::new(&r.name).size(12.5 * t).color(nc);
-                                ui.label(if r.current { name.strong() } else { name });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                                            let (v, col) = ticked(&r.value, &r.colour, &r.tick, &sc.bad);
-                                            ui.label(RichText::new(v).font(theme::bold(if r.current { 15.0 } else { 12.5 } * t)).color(col));
-                                            if !r.sub.is_empty() {
-                                                ui.label(RichText::new(&r.sub).size(10.0 * t).color(css(&sc.dim)));
-                                            }
-                                        });
-                                    });
-                                    if !r.delta.is_empty() {
-                                        ui.label(RichText::new(&r.delta).size(11.0 * t).color(css(&r.delta_colour)));
-                                    }
-                                });
+                    // the preview is in a horizontal row, which the rows here would follow
+                    ui.vertical(|ui| {
+                        ui.set_width(220.0 * k);
+                        ui.spacing_mut().item_spacing = vec2(7.0 * k, 3.0 * k);
+                        ui.horizontal(|ui| {
+                            if show_head {
+                                self.heads.show(ui, &p.uuid, 24.0 * t);
+                            }
+                            ui.label(RichText::new(&p.name).font(theme::bold(15.0 * t)).color(css(&sc.text)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(&p.span).size(11.0 * t).color(css(&sc.dim)));
                             });
                         });
-                    }
+                        for r in &p.rows {
+                            let fill = if r.current { css(&sc.hi) } else { Color32::TRANSPARENT };
+                            egui::Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric((6.0 * k) as i8, (2.0 * k) as i8)).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if !r.dot.is_empty() {
+                                        let (rect, _) = ui.allocate_exact_size(vec2(6.0 * k, 6.0 * k), Sense::hover());
+                                        ui.painter().circle_filled(rect.center(), 3.0 * k, css(&r.dot));
+                                    }
+                                    let nc = if r.name_colour.is_empty() { css(&sc.dim) } else { css(&r.name_colour) };
+                                    let name = RichText::new(&r.name).size(12.5 * t).color(nc);
+                                    ui.label(if r.current { name.strong() } else { name });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                                let (v, col) = ticked(&r.value, &r.colour, &r.tick, &sc.bad);
+                                                ui.label(RichText::new(v).font(theme::bold(if r.current { 15.0 } else { 12.5 } * t)).color(col));
+                                                if !r.sub.is_empty() {
+                                                    ui.label(RichText::new(&r.sub).size(10.0 * t).color(css(&sc.dim)));
+                                                }
+                                            });
+                                        });
+                                        if !r.delta.is_empty() {
+                                            ui.label(RichText::new(&r.delta).size(11.0 * t).color(css(&r.delta_colour)));
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
                 });
             }
             _ => {

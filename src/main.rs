@@ -39,6 +39,9 @@ fn main() -> eframe::Result {
     // minimise, leaving it in the taskbar). Under XWayland hiding works, so use X11.
     #[cfg(target_os = "linux")]
     if std::env::var_os("RS_WAYLAND").is_none() {
+        if let Some(w) = std::env::var_os("WAYLAND_DISPLAY") {
+            let _ = platform::WAYLAND.set(w);
+        }
         // Safe: nothing else is running yet. Set RS_WAYLAND=1 to stay on Wayland.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
@@ -52,6 +55,18 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     update::clean_up();
+    let run = |renderer| eframe::run_native("Ranked Stats", options(renderer), Box::new(|cc| Ok(Box::new(app::App::new(cc)))));
+    let res = run(eframe::Renderer::Glow);
+    // no OpenGL 2 (remote desktop, virtual machines, missing graphics drivers): Direct3D can run
+    // in software there
+    #[cfg(windows)]
+    let res = res.or_else(|_| run(eframe::Renderer::Wgpu)).inspect_err(|e| {
+        platform::error_box(&format!("Ranked Stats couldn't open its window. Updating your graphics driver may help.\n\n{e}"));
+    });
+    res
+}
+
+fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -63,7 +78,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(std::sync::Arc::new(window_icon())),
-        renderer: eframe::Renderer::Glow,
+        renderer,
         persist_window: true,
         ..Default::default()
     };
@@ -78,5 +93,5 @@ fn main() -> eframe::Result {
         // and never the real app's saved window state
         options.persistence_path = std::env::var_os("RS_SHOT_DIR").map(|d| std::path::PathBuf::from(d).join("eframe"));
     }
-    eframe::run_native("Ranked Stats", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    options
 }

@@ -8,19 +8,81 @@ pub fn open(target: impl AsRef<std::ffi::OsStr>) {
     #[cfg(windows)]
     let _ = Command::new("explorer").arg(target).spawn();
     #[cfg(not(windows))]
-    let _ = Command::new("xdg-open").arg(target).spawn();
+    let _ = system_command("xdg-open").arg(target).spawn();
+}
+
+/// WAYLAND_DISPLAY before main() took it away, for the programs started from here.
+#[cfg(not(windows))]
+pub static WAYLAND: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+
+/// A command for a program outside the app. An AppImage sets GTK_PATH, XDG_DATA_DIRS and others
+/// to its own copies, which break other GTK programs if they inherit them.
+#[cfg(not(windows))]
+pub fn system_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(program);
+    if let Some(w) = WAYLAND.get() {
+        c.env("WAYLAND_DISPLAY", w);
+    }
+    if let Ok(dir) = std::env::var("APPDIR") {
+        for (k, v) in std::env::vars_os() {
+            match without_appdir(&v.to_string_lossy(), &dir) {
+                Some(rest) if rest.is_empty() => c.env_remove(k),
+                Some(rest) => c.env(k, rest),
+                None => &mut c,
+            };
+        }
+        for k in ["GDK_BACKEND", "GTK_THEME", "APPIMAGE", "ARGV0", "OWD"] {
+            c.env_remove(k);
+        }
+    }
+    c
+}
+
+/// A variable's value without the paths inside `dir`, or None if it has none.
+#[cfg(not(windows))]
+fn without_appdir(value: &str, dir: &str) -> Option<String> {
+    value.contains(dir).then(|| value.split(':').filter(|p| !p.is_empty() && !p.starts_with(dir)).collect::<Vec<_>>().join(":"))
+}
+
+/// Asks the shell directly, as `explorer /select` sometimes opens the folder with nothing selected.
+#[cfg(windows)]
+fn select_in_explorer(file: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        let ok = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0) >= 0;
+        if !item.is_null() {
+            ILFree(item);
+        }
+        CoUninitialize();
+        ok
+    }
 }
 
 /// Open the file's folder in the file manager with the file selected.
 pub fn show_in_folder(file: &Path) {
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer").arg(format!("/select,{}", file.display())).spawn();
+        let file = file.to_path_buf();
+        // its own thread, as it needs COM and can take a moment
+        std::thread::spawn(move || {
+            if !select_in_explorer(&file) {
+                use std::os::windows::process::CommandExt;
+                // only the path in quotes: with the whole argument quoted, Explorer opens Documents
+                let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+            }
+        });
     }
     #[cfg(not(windows))]
     {
         // Dolphin (and other file managers) select the file through this D-Bus call.
-        let ok = Command::new("dbus-send")
+        let ok = system_command("dbus-send")
             .args([
                 "--session",
                 "--print-reply",
@@ -50,6 +112,14 @@ fn file_uri(file: &Path) -> String {
         }
     }
     s
+}
+
+/// For when there's no window to show an error in.
+#[cfg(windows)]
+pub fn error_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Ranked Stats").as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
 #[derive(Clone, Copy)]
@@ -116,4 +186,15 @@ pub fn launcher_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
         data.push(home.join(".var/app/org.prismlauncher.PrismLauncher/data"));
     }
     (games, data)
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    #[test]
+    fn appimage_paths_are_taken_out() {
+        let strip = |v| super::without_appdir(v, "/tmp/.mount_x");
+        assert_eq!(strip("/tmp/.mount_x/usr/share:/usr/share:"), Some("/usr/share".into()));
+        assert_eq!(strip("/tmp/.mount_x//usr/lib/gtk-3.0"), Some(String::new()));
+        assert_eq!(strip("/usr/bin:/bin"), None);
+    }
 }

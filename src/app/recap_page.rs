@@ -25,6 +25,8 @@ pub struct RecapView {
     /// Lower-case player name and year the data is for.
     for_player: Option<(String, i64)>,
     data: Option<Fetch<Arc<Data>>>,
+    /// Worked out after the player had finished loading (before that it's only what was saved).
+    complete: bool,
     /// "Get the rest of 2026".
     download: Option<(Arc<Control>, DownloadState)>,
     pub kind: Option<Kind>,
@@ -257,9 +259,17 @@ impl App {
         let name = self.recap_player()?;
         let year = recap::active_year(fmt::now())?;
         let key = (name.to_lowercase(), year);
-        if self.recap.for_player.as_ref() != Some(&key) || self.recap.data.is_none() {
+        let done = self.player.as_ref().is_some_and(|p| p.data.lock().unwrap().done);
+        let same = self.recap.for_player.as_ref() == Some(&key);
+        self.recap.complete &= done;
+        // again once everything's loaded, but not in the middle of the story
+        let redo = done && !self.recap.complete && self.page != Page::RecapStory;
+        if !same || self.recap.data.is_none() || redo {
+            if !same {
+                self.recap.kind = None;
+            }
             self.recap.for_player = Some(key);
-            self.recap.kind = None;
+            self.recap.complete = done;
             let api = self.api.clone();
             let others = self.compare_season().map(|s| self.baseline.get(s));
             let (public_rules, private_rules) = (self.settings.public_rules, self.settings.private_rules);
@@ -400,10 +410,10 @@ impl App {
         let Some(d) = self.recap_data(ui.ctx()) else {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| match self.recap.data.as_ref().and_then(|f| f.lock().unwrap().as_ref().and_then(|r| r.as_ref().err().cloned())) {
-                Some(e) => {
+                Some(e) if self.recap.complete => {
                     ui.label(RichText::new(format!("No recap: {e}")).color(theme::BAD));
                 }
-                None => {
+                _ => {
                     ui.spinner();
                     ui.label(RichText::new("Working out your year…").color(theme::DIM));
                 }
@@ -557,8 +567,10 @@ impl App {
             let next = self.recap.slide as i32 + step;
             if next >= 0 && (next as usize) < list.len() {
                 self.recap.slide = next as usize;
-                self.recap.slide_start = now;
-                self.recap.paused_at = self.recap.paused_at.map(|_| now);
+                // while paused, the next slide shows with its animations finished
+                let paused = self.recap.paused_at.is_some();
+                self.recap.slide_start = if paused { now - 3.0 } else { now };
+                self.recap.paused_at = paused.then_some(now);
             }
         }
         if self.recap.paused_at.is_none() && !last {
@@ -963,7 +975,9 @@ impl App {
         if public {
             top.push(("W–L–D", format!("{}–{}–{}", r.wins, r.losses, r.draws), ""));
         } else {
-            top.push(("Finished first", format!("{:.0}%", r.win_rate() * 100.0), "Of rooms with other people"));
+            if r.rooms.0 + r.rooms.1 > 0 {
+                top.push(("Finished first", format!("{:.0}%", r.win_rate() * 100.0), "Of rooms with other people"));
+            }
             top.push(("Solo rooms", n(r.solo.0 as f64), ""));
         }
         top.push(("Time playing", hours(r.play_ms), ""));
@@ -1028,6 +1042,9 @@ impl App {
                     row(ui, "Countries", &r.countries.to_string());
                 } else {
                     ui.label(RichText::new("Regulars").font(theme::bold(15.0)));
+                    if r.people.is_empty() {
+                        ui.label(RichText::new("You played on your own").color(theme::DIM));
+                    }
                     for p in r.people.iter().take(5) {
                         row(ui, &p.name, &format!("{} rooms · {}–{}", p.matches, p.wins, p.losses));
                     }
@@ -1110,6 +1127,7 @@ impl App {
         let Some(d) = self.recap_data(ctx) else { return };
         let mut open = true;
         let mut save = false;
+        let before = (dlg.kind, dlg.portrait);
         egui::Window::new("Download summary card").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             egui::Grid::new("card-opts").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 let kinds = d.kinds();
@@ -1155,11 +1173,15 @@ impl App {
                 save = true;
             }
         });
+        if (dlg.kind, dlg.portrait) != before {
+            dlg.saved = None;
+        }
         if save && let Ok(r) = d.get(dlg.kind) {
             let page = summary_card(&d, r, dlg.portrait);
             let fonts = self.fonts();
             let dir = super::export_page::export_dir();
-            let file = dir.join(format!("{} {} recap {}.png", super::export_page::safe(&d.name), d.year, dlg.kind.key()));
+            let size = if dlg.portrait { "1080x1920" } else { "1920x1080" };
+            let file = dir.join(format!("{} {} recap {} {size}.png", super::export_page::safe(&d.name), d.year, dlg.kind.key()));
             dlg.saved = Some(
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| e.to_string())

@@ -338,9 +338,9 @@ pub fn load_player(api: Arc<Api>, baseline: Arc<Baseline>, args: LoadArgs, wake:
                 d.done = true;
                 if let Some(e) = &error {
                     if d.profile.is_some() {
-                        d.notice = Some(format!("Showing saved data. {e}"));
+                        d.notice = Some(format!("Showing saved data. {}", crate::fmt::sentence(e)));
                     } else {
-                        d.error = Some(e.clone());
+                        d.error = Some(crate::fmt::sentence(e));
                     }
                 }
                 if notice.is_some() {

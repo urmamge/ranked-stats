@@ -296,7 +296,10 @@ impl App {
             baseline,
             search: SearchBox::default(),
             player: None,
-            custom_days: 14,
+            custom_days: match settings.period {
+                Period::Days(d) => d,
+                _ => 14,
+            },
             season_retry: None,
             season_prev: None,
             page: Page::Overview,
@@ -675,7 +678,10 @@ impl eframe::App for App {
         if self.hide_in > 0 {
             self.hide_in -= 1;
             if self.hide_in == 0 {
-                crate::tray::hide();
+                // without a tray icon there'd be no way to bring it back
+                if self._tray.is_some() {
+                    crate::tray::hide();
+                }
             } else {
                 ctx.request_repaint();
             }
@@ -1071,6 +1077,9 @@ impl App {
                     && ui.small_button("Make default").on_hover_text("Open this player when the app starts").clicked()
                 {
                     self.settings.default_player = name.clone();
+                    if let Some(d) = &mut self.draft {
+                        d.default_player = name.clone();
+                    }
                     self.settings.save();
                 }
                 let fav = self.settings.favourites.iter().position(|f| f.uuid == uuid);
@@ -1321,6 +1330,10 @@ impl App {
                             if resp.clicked() {
                                 pick = Some(k.name.clone());
                             }
+                        }
+                        if !valid && list.is_empty() {
+                            let why = if typed.len() < 2 { "Keep typing…" } else { "Names only have letters, numbers and _, up to 16" };
+                            ui.label(RichText::new(why).color(theme::DIM));
                         }
                         let exact_known = list.iter().any(|k| k.name.to_lowercase() == typed);
                         if !exact_known && valid {
@@ -1705,6 +1718,9 @@ impl App {
         if let Some(t) = pick_tier {
             if self.settings.compare_tier != t {
                 self.settings.compare_tier = t;
+                if let Some(d) = &mut self.draft {
+                    d.compare_tier = t;
+                }
                 self.settings.save();
             }
             choose = Some(None);
@@ -1797,17 +1813,7 @@ impl App {
     }
 
     fn misc_stats(&self, misc: &stats::Misc, ms: &[&MyMatch]) -> Vec<Stat> {
-        let mut items = vec![st("Choke rate", fmt::pct1(misc.choke_rate), Some(misc.choke_rate), -1, "Matches with a real death or a seed reset (death resets don't count)")];
-        if self.mode == Mode::Public {
-            items.push(st("Resilience", fmt::pct1(misc.resilience), Some(misc.resilience), 1, "Of matches with a death or reset, how many were still won"));
-            items.push(st("Momentum", format!("{:+.3}", misc.momentum), None, 0, "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: bouncing back."));
-            let opp: Vec<i32> = ms.iter().flat_map(|m| m.opps.iter().filter_map(|(u, _)| m.m.change_for(u).and_then(|c| c.elo))).collect();
-            if !opp.is_empty() {
-                let a = opp.iter().sum::<i32>() / opp.len() as i32;
-                items.push(st("Avg opponent Elo", a.to_string(), Some(a as f64), 0, ""));
-            }
-        }
-        items
+        misc_list(self.mode, misc, ms)
     }
 
     /// One stat section: a grid on its own, or You | Them rows when comparing with a player.
@@ -2130,11 +2136,17 @@ impl App {
                     } else {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            for (i, o) in opps.iter().enumerate() {
+                            // a big room would push the other columns off the page
+                            let shown = if opps.len() > 4 { 3 } else { opps.len() };
+                            for (i, o) in opps[..shown].iter().enumerate() {
                                 if i > 0 {
                                     ui.label(RichText::new(", ").color(theme::DIM));
                                 }
                                 player_link(ui, &o.nickname, &mut self.open_player);
+                            }
+                            if shown < opps.len() {
+                                let rest: Vec<&str> = opps[shown..].iter().map(|o| o.nickname.as_str()).collect();
+                                ui.label(RichText::new(format!(" + {} more", rest.len())).color(theme::DIM)).on_hover_text(rest.join(", "));
                             }
                         });
                     }
@@ -2415,13 +2427,13 @@ impl App {
                     }
                     ui.end_row();
                     for (i, u) in lb.users.iter().enumerate() {
-                        ui.label(if phase { (i + 1).to_string() } else { opt(u.rank, |r| r.to_string()) });
+                        let (elo, rank) = u.standing(self.lb_season.is_some());
+                        ui.label(if phase { (i + 1).to_string() } else { opt(rank, |r| r.to_string()) });
                         player_link(ui, &u.nickname, &mut self.open_player);
                         if phase {
                             ui.label(RichText::new(opt(u.season_result.phase_points, |p| p.to_string())).font(theme::bold(14.0)));
                             ui.label(opt(u.pred_phase_points, |p| p.to_string()));
                         }
-                        let elo = u.elo;
                         ui.label(RichText::new(opt(elo, |e| e.to_string())).color(elo.map(|e| theme::tier_colour(Tier::of(e))).unwrap_or(theme::DIM)));
                         if !phase {
                             ui.label(opt(u.season_result.highest, |e| e.to_string()));
@@ -2648,7 +2660,7 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("Windows");
+                    ui.label(if cfg!(windows) { "Windows" } else { "Window" });
                     ui.vertical(|ui| {
                         ui.checkbox(&mut draft.start_with_windows, if cfg!(windows) { "Start with Windows (in the system tray)" } else { "Start at login (in the system tray)" });
                         ui.checkbox(&mut draft.close_to_tray, "Closing the window keeps it running in the tray");
@@ -2664,7 +2676,7 @@ impl App {
                     ui.label("Overlay port");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut draft.overlay_port).range(1024..=65535));
-                        ui.label(RichText::new("Restart the app after changing it").size(12.0).color(theme::DIM));
+                        ui.label(RichText::new("Update the URLs in OBS after changing it").size(12.0).color(theme::DIM));
                     });
                     ui.end_row();
 
@@ -2770,7 +2782,10 @@ impl App {
                 self.settings_error = Some(format!("Couldn't change starting with Windows: {e}"));
             }
             let reload = draft.include_casual != self.settings.include_casual;
-            self.settings = draft;
+            if draft.overlay_port != self.settings.overlay_port {
+                crate::overlay::server::start(self.engine.clone(), draft.overlay_port);
+            }
+            self.settings = self.settings.with_edits(draft);
             self.settings.save();
             self.analysis = None;
             if reload {
@@ -3018,5 +3033,30 @@ fn explain(ui: &mut Ui, mode: Mode, rules: Rules, vs_player: bool) {
     }
     for l in lines {
         ui.label(RichText::new(l).size(12.5).color(theme::DIM));
+    }
+}
+
+/// The same rows with or without matches: two players' lists are shown side by side.
+fn misc_list(mode: Mode, misc: &stats::Misc, ms: &[&MyMatch]) -> Vec<Stat> {
+    let mut items = vec![st("Choke rate", fmt::pct1(misc.choke_rate), Some(misc.choke_rate), -1, "Matches with a real death or a seed reset (death resets don't count)")];
+    if mode == Mode::Public {
+        items.push(st("Resilience", fmt::pct1(misc.resilience), Some(misc.resilience), 1, "Of matches with a death or reset, how many were still won"));
+        items.push(st("Momentum", format!("{:+.3}", misc.momentum), None, 0, "Above 0: wins follow wins and losses follow losses more than chance would say. Below 0: bouncing back."));
+        let opp: Vec<i32> = ms.iter().flat_map(|m| m.opps.iter().filter_map(|(u, _)| m.m.change_for(u).and_then(|c| c.elo))).collect();
+        let avg = (!opp.is_empty()).then(|| opp.iter().sum::<i32>() / opp.len() as i32);
+        items.push(st("Avg opponent Elo", opt(avg, |a| a.to_string()), avg.map(|a| a as f64), 0, ""));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misc_rows_without_matches() {
+        let rows = misc_list(Mode::Public, &stats::Misc::default(), &[]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].text, "–");
     }
 }

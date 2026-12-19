@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::model::*;
 
 const BASE: &str = "https://api.mcsrranked.com";
-const UA: &str = "RankedStats/0.1 (personal stats viewer)";
+pub const UA: &str = concat!("RankedStats/", env!("CARGO_PKG_VERSION"), " (personal stats viewer)");
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -120,10 +120,7 @@ impl Api {
             let v: serde_json::Value = serde_json::from_str(&body)
                 .map_err(|_| format!("MCSR Ranked API returned {status}"))?;
             if v["status"] != "success" {
-                let msg = v["data"]["error"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v["data"].to_string());
+                let msg = error_text(&v["data"]).unwrap_or_else(|| format!("MCSR Ranked API returned {status}"));
                 return Err(if msg == "User is not exists." {
                     "No player with that name".into()
                 } else {
@@ -158,6 +155,10 @@ impl Api {
     }
 
     pub fn profile(&self, name: &str) -> Res<Profile> {
+        // enc() would drop the odd characters and look up somebody else
+        if name.is_empty() || enc(name) != name {
+            return Err("No player with that name".into());
+        }
         self.get(&format!("{BASE}/users/{}", enc(name)))
     }
 
@@ -262,6 +263,16 @@ impl Api {
     }
 }
 
+/// The message in an API error: `{"error": "..."}`, or deeper for a bad header
+/// (`{"headers": {"Private-Key": "..."}}`).
+fn error_text(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Object(o) => o.values().find_map(error_text),
+        _ => None,
+    }
+}
+
 fn enc(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -270,6 +281,14 @@ fn enc(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn error_messages() {
+        let t = |s: &str| super::error_text(&serde_json::from_str(s).unwrap());
+        assert_eq!(t(r#"{"error":"not found"}"#).unwrap(), "not found");
+        assert_eq!(t(r#"{"headers":{"Private-Key":"Private key is incorrect."}}"#).unwrap(), "Private key is incorrect.");
+        assert_eq!(t("null"), None);
+    }
+
     #[test]
     fn ratelimit_header() {
         assert_eq!(super::parse_ratelimit(r#""500-in-10min"; r=499; t=600"#), Some((499, 600)));
