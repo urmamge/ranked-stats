@@ -296,7 +296,10 @@ impl App {
             baseline,
             search: SearchBox::default(),
             player: None,
-            custom_days: 14,
+            custom_days: match settings.period {
+                Period::Days(d) => d,
+                _ => 14,
+            },
             season_retry: None,
             season_prev: None,
             page: Page::Overview,
