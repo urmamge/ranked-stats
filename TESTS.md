@@ -231,7 +231,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### export-png
 **Steps:** tick every section, PNG, Save PNG, in both widths.
 
-**Expected:** PNGs 1080 and 1600 wide (or a multiple of it) with readable text. The 1600 one puts narrow tables side by side, without a big empty area.
+**Expected:** PNGs 1080 and 1600 wide (or a multiple of it) with readable text. The 1600 one puts narrow tables side by side, without a big empty area, also with 50 matches. Saving twice in the same minute keeps both files.
 
 ### export-text
 **Steps:** Text, Copy text, then Save .txt.

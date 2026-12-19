@@ -364,7 +364,8 @@ impl App {
             };
             if ui.add(egui::Button::new(RichText::new(save).font(theme::bold(14.0))).fill(egui::Color32::from_rgb(124, 98, 214))).clicked() {
                 let dir = export_dir();
-                let file = dir.join(format!("{} {} {}.{}", safe(&name), if self.mode == Mode::Public { "ranked" } else { "private" }, fmt::stamp(fmt::now()), o.format.ext()));
+                let stem = format!("{} {} {}", safe(&name), if self.mode == Mode::Public { "ranked" } else { "private" }, fmt::stamp(fmt::now()));
+                let file = unused(&dir, &stem, o.format.ext());
                 let r = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| self.write_export(doc, &file)).map(|_| file);
                 self.export.saved = Some(r);
             }
@@ -579,6 +580,15 @@ fn pick<'a>(rows: &'a [Row], on: &[bool]) -> Vec<&'a Row> {
 
 pub(super) fn export_dir() -> PathBuf {
     dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")).join("Ranked Stats exports")
+}
+
+/// `stem.ext`, or `stem (2).ext` and so on if there's already one.
+fn unused(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    (2..).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap()
 }
 
 pub(super) fn safe(name: &str) -> String {
