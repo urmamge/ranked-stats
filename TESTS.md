@@ -100,7 +100,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### shared-sample
 **Steps:** after first-run, wait a minute and look in the `comparison` folder.
 
-**Expected:** there's an `s<season>.v2.jsonl` of a few MB, and the bottom bar counts thousands of matches rather than starting from 0.
+**Expected:** there's an `s<season>.v2.jsonl` of 20 MB or so, and the bottom bar counts thousands of matches rather than starting from 0.
 
 ### second-copy
 **Steps:** with the app open, close it to the tray, then start it again.
@@ -174,12 +174,12 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### periods
 **Steps:** go through every period, then Custom with 7 days.
 
-**Expected:** the match count changes to fit each one, and the last one is still picked after a restart.
+**Expected:** the match count changes to fit each one, and the last one is still picked after a restart, with 7 days still in the Custom box.
 
 ### splits-page
 **Steps:** open Splits and click each split in the step breakdown.
 
-**Expected:** the radar, table and steps all show. Blind and Stronghold say there's nothing recorded inside them.
+**Expected:** the radar, table and steps all show. Blind says there's nothing recorded inside it. In a narrow window the table scrolls sideways to its last column.
 
 ### types-page
 **Steps:** open the page.
@@ -209,7 +209,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### everyone-pages
 **Steps:** open all three leaderboards and an older season, the weekly race (and the one before), and Live.
 
-**Expected:** they all fill in, and clicking a name opens that player.
+**Expected:** they all fill in, and clicking a name opens that player. The older season shows the Elo and ranks it ended with, not today's.
 
 ### small-window
 **Steps:** shrink the window as far as it goes and open each page and Settings.
@@ -226,7 +226,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### export-pdf
 **Steps:** Export, PDF, Save PDF.
 
-**Expected:** a PDF in `Documents/Ranked Stats exports` that opens, with the same numbers as the preview.
+**Expected:** a PDF in `Documents/Ranked Stats exports` that opens, with the same numbers as the preview and no nearly empty last page.
 
 ### export-png
 **Steps:** tick every section, PNG, Save PNG, in both widths.
@@ -253,7 +253,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### recap-card
 **Steps:** on Results, save the card both ways up.
 
-**Expected:** PNGs of 1080x1920 and 1920x1080.
+**Expected:** two separate PNGs, 1080x1920 and 1920x1080.
 
 ### recap-not-enough
 **Steps:** open the recap for a player with hardly any matches this year.
