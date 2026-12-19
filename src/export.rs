@@ -340,6 +340,16 @@ pub enum Op {
     Dot { x: f32, y: f32, r: f32, c: Rgb },
 }
 
+impl Op {
+    fn right_by(mut self, dx: f32) -> Op {
+        match &mut self {
+            Op::Text { x, .. } | Op::Rect { x, .. } | Op::Dot { x, .. } => *x += dx,
+            Op::Line { pts, .. } => pts.iter_mut().for_each(|q| q.0 += dx),
+        }
+        self
+    }
+}
+
 pub struct Page {
     pub w: f32,
     pub h: f32,
@@ -379,6 +389,8 @@ struct Pager {
     y: f32,
     w: f32,
     page_h: Option<f32>,
+    /// The least of the width a table takes up.
+    fill: f32,
 }
 
 impl Pager {
@@ -396,7 +408,9 @@ impl Pager {
         self.ops.push(Op::Text { x, y, size, bold, c, s: s.to_string(), right });
     }
     fn wrap(&mut self, s: &str, size: f32, c: Rgb) {
-        let max = self.w - 2.0 * MARGIN;
+        // images use the system font, which can be a bit wider than Helvetica
+        let slack = if self.page_h.is_none() { 1.1 } else { 1.0 };
+        let max = (self.w - 2.0 * MARGIN) / slack;
         let mut line = String::new();
         let mut out = Vec::new();
         for word in s.split_whitespace() {
@@ -421,8 +435,7 @@ impl Pager {
 
 /// Lays the document out on pages `w` wide; `page_h` None = one page as tall as it needs.
 pub fn layout(doc: &Doc, w: f32, page_h: Option<f32>, pal: &Palette) -> Vec<Page> {
-    let mut p = Pager { pages: vec![], ops: vec![], y: MARGIN, w, page_h };
-    let avail = w - 2.0 * MARGIN;
+    let mut p = Pager { pages: vec![], ops: vec![], y: MARGIN, w, page_h, fill: 0.55 };
 
     if !doc.title.is_empty() || !doc.sub.is_empty() {
         if !doc.title.is_empty() {
@@ -442,122 +455,11 @@ pub fn layout(doc: &Doc, w: f32, page_h: Option<f32>, pal: &Palette) -> Vec<Page
         p.y += 10.0;
     }
 
-    for b in &doc.blocks {
-        match b {
-            Block::Table { title, note, head, rows, left } => {
-                let cols = rows.iter().map(|r| r.len()).chain([head.len()]).max().unwrap_or(0);
-                if cols == 0 {
-                    continue;
-                }
-                let mut fs = 9.5f32;
-                let widths = |fs: f32| {
-                    let pad = fs * 1.6;
-                    let mut wv = vec![0f32; cols];
-                    for (i, h) in head.iter().enumerate() {
-                        wv[i] = wv[i].max(measure(h, fs - 1.0, true));
-                    }
-                    for r in rows {
-                        for (i, c) in r.iter().enumerate() {
-                            wv[i] = wv[i].max(measure(&c.text, fs, c.tone == Tone::Strong || i == 0));
-                        }
-                    }
-                    wv.iter().map(|x| x + pad).collect::<Vec<f32>>()
-                };
-                // a little slack: the PNG's Segoe UI isn't exactly Helvetica
-                let mut wv = widths(fs);
-                while wv.iter().sum::<f32>() * 1.04 > avail && fs > 5.5 {
-                    fs -= 0.25;
-                    wv = widths(fs);
-                }
-                let table_w = wv.iter().sum::<f32>().min(avail).max(avail * 0.55);
-                // spare width goes to the first column so numbers stay together on the right
-                let spare = table_w - wv.iter().sum::<f32>();
-                if spare > 0.0 {
-                    wv[0] += spare;
-                }
-                let rh = fs * 1.85;
-                p.need(22.0 + rh * (2.0 + (rows.len().min(3) as f32)));
-                p.y += 16.0;
-                let y = p.y;
-                p.text(MARGIN, y, 11.5, true, pal.accent, title, false);
-                p.y += 6.0;
-                let row_at = |p: &mut Pager, cells: &[(String, Rgb, bool)], size: f32| {
-                    let base = p.y + rh * 0.68;
-                    let mut x = MARGIN;
-                    for (i, (s, c, bold)) in cells.iter().enumerate() {
-                        if i == 0 || left.contains(&i) {
-                            p.text(x + 4.0, base, size, *bold, *c, s, false);
-                        } else {
-                            p.text(x + wv[i] - 4.0, base, size, *bold, *c, s, true);
-                        }
-                        x += wv[i];
-                    }
-                };
-                if !head.is_empty() {
-                    p.need(rh);
-                    let cells: Vec<(String, Rgb, bool)> = head.iter().map(|h| (h.clone(), pal.dim, true)).collect();
-                    row_at(&mut p, &cells, fs - 1.0);
-                    p.y += rh;
-                    let y = p.y;
-                    p.ops.push(Op::Line { pts: vec![(MARGIN, y), (MARGIN + table_w, y)], w: 0.8, c: pal.line });
-                }
-                for (ri, r) in rows.iter().enumerate() {
-                    p.need(rh);
-                    if ri % 2 == 1 {
-                        let y = p.y;
-                        p.ops.push(Op::Rect { x: MARGIN, y, w: table_w, h: rh, c: pal.stripe });
-                    }
-                    let cells: Vec<(String, Rgb, bool)> =
-                        r.iter().enumerate().map(|(i, c)| (c.text.clone(), pal.tone(c.tone), c.tone == Tone::Strong || i == 0)).collect();
-                    row_at(&mut p, &cells, fs);
-                    p.y += rh;
-                }
-                if let Some(n) = note {
-                    p.y += 2.0;
-                    p.wrap(n, 7.5, pal.dim);
-                }
-                p.y += 8.0;
-            }
-            Block::Graph { title, time, points, avg } => {
-                let gh = 140.0;
-                p.need(26.0 + gh + 30.0);
-                p.y += 16.0;
-                let y = p.y;
-                p.text(MARGIN, y, 11.5, true, pal.accent, title, false);
-                p.y += 8.0;
-                let (x0, y0, gw) = (MARGIN, p.y, avail);
-                p.ops.push(Op::Rect { x: x0, y: y0, w: gw, h: gh, c: pal.stripe });
-                if points.len() >= 2 {
-                    let (tmin, tmax) = (points.first().unwrap().0, points.last().unwrap().0);
-                    let lo = points.iter().map(|q| q.1).fold(f64::MAX, f64::min);
-                    let hi = points.iter().map(|q| q.1).fold(f64::MIN, f64::max);
-                    let padv = ((hi - lo) * 0.08).max(1.0);
-                    let (lo, hi) = (lo - padv, hi + padv);
-                    let left = 46.0;
-                    let sx = |t: i64| x0 + left + (gw - left - 10.0) * ((t - tmin) as f32 / (tmax - tmin).max(1) as f32);
-                    let sy = |v: f64| y0 + 8.0 + (gh - 16.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
-                    let lab = |v: f64| if *time { crate::fmt::time_short(v.max(0.0) as u64) } else { format!("{}", v.round() as i64) };
-                    for v in [hi - padv, (hi + lo) / 2.0, lo + padv] {
-                        let yy = sy(v);
-                        p.ops.push(Op::Line { pts: vec![(x0 + left, yy), (x0 + gw - 10.0, yy)], w: 0.5, c: pal.line });
-                        p.text(x0 + left - 6.0, yy + 3.0, 7.5, false, pal.dim, &lab(v), true);
-                    }
-                    for q in points {
-                        p.ops.push(Op::Dot { x: sx(q.0), y: sy(q.1), r: 1.6, c: pal.dim });
-                    }
-                    if avg.len() >= 2 {
-                        p.ops.push(Op::Line { pts: avg.iter().map(|q| (sx(q.0), sy(q.1))).collect(), w: 1.8, c: pal.accent });
-                    }
-                    let yb = y0 + gh + 11.0;
-                    p.text(x0 + left, yb, 7.5, false, pal.dim, &crate::fmt::date(tmin), false);
-                    p.text(x0 + gw - 10.0, yb, 7.5, false, pal.dim, &crate::fmt::date(tmax), true);
-                } else {
-                    p.text(x0 + 12.0, y0 + gh / 2.0, 9.0, false, pal.dim, "Not enough matches for a graph", false);
-                }
-                p.y += gh + 16.0;
-                p.wrap("Dots: each match. Line: average of the last 10.", 7.5, pal.dim);
-                p.y += 8.0;
-            }
+    if page_h.is_none() && w >= TWO_COLUMNS {
+        two_columns(&mut p, &doc.blocks, pal);
+    } else {
+        for b in &doc.blocks {
+            block(&mut p, b, pal);
         }
     }
 
@@ -569,6 +471,174 @@ pub fn layout(doc: &Doc, w: f32, page_h: Option<f32>, pal: &Palette) -> Vec<Page
     let h = page_h.unwrap_or(p.y);
     p.pages.push(Page { w, h, ops: std::mem::take(&mut p.ops) });
     p.pages
+}
+
+/// Images at least this wide put narrow tables side by side.
+const TWO_COLUMNS: f32 = 700.0;
+const COLUMN_GAP: f32 = 24.0;
+
+/// Narrow tables go in whichever column is shorter. Graphs, wide tables and a table with nothing
+/// to sit next to get the full width.
+fn two_columns(p: &mut Pager, blocks: &[Block], pal: &Palette) {
+    let col = (p.w - 2.0 * MARGIN - COLUMN_GAP) / 2.0;
+    p.fill = 1.0;
+    for group in blocks.chunk_by(|a, b| narrow(a, col) && narrow(b, col)) {
+        if let [b] = group {
+            block(p, b, pal);
+            continue;
+        }
+        let mut ys = [p.y; 2];
+        for (n, b) in group.iter().enumerate() {
+            let i = usize::from(ys[1] < ys[0]);
+            let mut c = Pager { pages: vec![], ops: vec![], y: ys[i], w: col + 2.0 * MARGIN, page_h: None, fill: 1.0 };
+            block(&mut c, b, pal);
+            // the last one shouldn't hang far below the other column
+            if n >= 2 && n + 1 == group.len() && c.y - ys[1 - i] > 100.0 {
+                p.y = ys[0].max(ys[1]);
+                block(p, b, pal);
+                ys = [p.y; 2];
+                break;
+            }
+            ys[i] = c.y;
+            let dx = i as f32 * (col + COLUMN_GAP);
+            p.ops.extend(c.ops.into_iter().map(|o| o.right_by(dx)));
+        }
+        p.y = ys[0].max(ys[1]);
+    }
+}
+
+/// Whether a table fits in `w` without its text getting much smaller. A long one would leave
+/// nothing but empty space beside it.
+fn narrow(b: &Block, w: f32) -> bool {
+    match b {
+        Block::Table { head, rows, .. } => rows.len() <= 15 && column_widths(head, rows, 8.5).iter().sum::<f32>() * 1.04 <= w,
+        Block::Graph { .. } => false,
+    }
+}
+
+fn column_widths(head: &[String], rows: &[Vec<Cell>], fs: f32) -> Vec<f32> {
+    let cols = rows.iter().map(|r| r.len()).chain([head.len()]).max().unwrap_or(0);
+    let mut wv = vec![0f32; cols];
+    for (i, h) in head.iter().enumerate() {
+        wv[i] = wv[i].max(measure(h, fs - 1.0, true));
+    }
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            wv[i] = wv[i].max(measure(&c.text, fs, c.tone == Tone::Strong || i == 0));
+        }
+    }
+    wv.iter().map(|x| x + fs * 1.6).collect()
+}
+
+fn block(p: &mut Pager, b: &Block, pal: &Palette) {
+    let avail = p.w - 2.0 * MARGIN;
+    match b {
+        Block::Table { title, note, head, rows, left } => {
+            let cols = rows.iter().map(|r| r.len()).chain([head.len()]).max().unwrap_or(0);
+            if cols == 0 {
+                return;
+            }
+            let mut fs = 9.5f32;
+            let widths = |fs: f32| column_widths(head, rows, fs);
+            // a little slack: the PNG's Segoe UI isn't exactly Helvetica
+            let mut wv = widths(fs);
+            while wv.iter().sum::<f32>() * 1.04 > avail && fs > 5.5 {
+                fs -= 0.25;
+                wv = widths(fs);
+            }
+            let table_w = wv.iter().sum::<f32>().min(avail).max(avail * p.fill);
+            // spare width goes to the first column so numbers stay together on the right
+            let spare = table_w - wv.iter().sum::<f32>();
+            // (unless that leaves a huge gap: then every column gets some)
+            if p.fill == 1.0 && spare > avail * 0.3 {
+                wv.iter_mut().for_each(|x| *x += spare / cols as f32);
+            } else if spare > 0.0 {
+                wv[0] += spare;
+            }
+            let rh = fs * 1.85;
+            p.need(22.0 + rh * (2.0 + (rows.len().min(3) as f32)));
+            p.y += 16.0;
+            let y = p.y;
+            p.text(MARGIN, y, 11.5, true, pal.accent, title, false);
+            p.y += 6.0;
+            let row_at = |p: &mut Pager, cells: &[(String, Rgb, bool)], size: f32| {
+                let base = p.y + rh * 0.68;
+                let mut x = MARGIN;
+                for (i, (s, c, bold)) in cells.iter().enumerate() {
+                    if i == 0 || left.contains(&i) {
+                        p.text(x + 4.0, base, size, *bold, *c, s, false);
+                    } else {
+                        p.text(x + wv[i] - 4.0, base, size, *bold, *c, s, true);
+                    }
+                    x += wv[i];
+                }
+            };
+            if !head.is_empty() {
+                p.need(rh);
+                let cells: Vec<(String, Rgb, bool)> = head.iter().map(|h| (h.clone(), pal.dim, true)).collect();
+                row_at(p, &cells, fs - 1.0);
+                p.y += rh;
+                let y = p.y;
+                p.ops.push(Op::Line { pts: vec![(MARGIN, y), (MARGIN + table_w, y)], w: 0.8, c: pal.line });
+            }
+            for (ri, r) in rows.iter().enumerate() {
+                p.need(rh);
+                if ri % 2 == 1 {
+                    let y = p.y;
+                    p.ops.push(Op::Rect { x: MARGIN, y, w: table_w, h: rh, c: pal.stripe });
+                }
+                let cells: Vec<(String, Rgb, bool)> =
+                    r.iter().enumerate().map(|(i, c)| (c.text.clone(), pal.tone(c.tone), c.tone == Tone::Strong || i == 0)).collect();
+                row_at(p, &cells, fs);
+                p.y += rh;
+            }
+            if let Some(n) = note {
+                p.y += 2.0;
+                p.wrap(n, 7.5, pal.dim);
+            }
+            p.y += 8.0;
+        }
+        Block::Graph { title, time, points, avg } => {
+            let gh = 140.0;
+            p.need(26.0 + gh + 30.0);
+            p.y += 16.0;
+            let y = p.y;
+            p.text(MARGIN, y, 11.5, true, pal.accent, title, false);
+            p.y += 8.0;
+            let (x0, y0, gw) = (MARGIN, p.y, avail);
+            p.ops.push(Op::Rect { x: x0, y: y0, w: gw, h: gh, c: pal.stripe });
+            if points.len() >= 2 {
+                let (tmin, tmax) = (points.first().unwrap().0, points.last().unwrap().0);
+                let lo = points.iter().map(|q| q.1).fold(f64::MAX, f64::min);
+                let hi = points.iter().map(|q| q.1).fold(f64::MIN, f64::max);
+                let padv = ((hi - lo) * 0.08).max(1.0);
+                let (lo, hi) = (lo - padv, hi + padv);
+                let left = 46.0;
+                let sx = |t: i64| x0 + left + (gw - left - 10.0) * ((t - tmin) as f32 / (tmax - tmin).max(1) as f32);
+                let sy = |v: f64| y0 + 8.0 + (gh - 16.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+                let lab = |v: f64| if *time { crate::fmt::time_short(v.max(0.0) as u64) } else { format!("{}", v.round() as i64) };
+                for v in [hi - padv, (hi + lo) / 2.0, lo + padv] {
+                    let yy = sy(v);
+                    p.ops.push(Op::Line { pts: vec![(x0 + left, yy), (x0 + gw - 10.0, yy)], w: 0.5, c: pal.line });
+                    p.text(x0 + left - 6.0, yy + 3.0, 7.5, false, pal.dim, &lab(v), true);
+                }
+                for q in points {
+                    p.ops.push(Op::Dot { x: sx(q.0), y: sy(q.1), r: 1.6, c: pal.dim });
+                }
+                if avg.len() >= 2 {
+                    p.ops.push(Op::Line { pts: avg.iter().map(|q| (sx(q.0), sy(q.1))).collect(), w: 1.8, c: pal.accent });
+                }
+                let yb = y0 + gh + 11.0;
+                p.text(x0 + left, yb, 7.5, false, pal.dim, &crate::fmt::date(tmin), false);
+                p.text(x0 + gw - 10.0, yb, 7.5, false, pal.dim, &crate::fmt::date(tmax), true);
+            } else {
+                p.text(x0 + 12.0, y0 + gh / 2.0, 9.0, false, pal.dim, "Not enough matches for a graph", false);
+            }
+            p.y += gh + 16.0;
+            p.wrap("Dots: each match. Line: average of the last 10.", 7.5, pal.dim);
+            p.y += 8.0;
+        }
+    }
 }
 
 // ---------- PNG ----------
@@ -844,6 +914,25 @@ mod tests {
         for (i, line) in table.lines().skip(3).take_while(|l| l.ends_with(" n ")).enumerate() {
             let off: usize = line[..10].parse().unwrap();
             assert!(s[off..].starts_with(&format!("{} 0 obj", i + 1)));
+        }
+    }
+
+    #[test]
+    fn wide_images_use_both_columns() {
+        let table = |n: usize| Block::Table { title: "T".into(), note: None, head: vec![], rows: vec![vec![Cell::new("Row"), Cell::new("1:00.0")]; n], left: vec![] };
+        let d = Doc { title: String::new(), sub: vec![], blocks: vec![table(8), table(3), table(3)] };
+        let titles = |w: f32| -> Vec<(f32, f32)> {
+            let p = layout(&d, w, None, &Palette::new(false)).remove(0);
+            assert!(p.ops.iter().all(|o| !matches!(o, Op::Rect { x, w: rw, .. } if x + rw > w - MARGIN + 0.1)));
+            p.ops.iter().filter_map(|o| if let Op::Text { x, y, s, .. } = o && s == "T" { Some((*x, *y)) } else { None }).collect()
+        };
+        let t = titles(800.0);
+        assert_eq!(t[0].1, t[1].1);
+        assert!(t[1].0 > 400.0 && t[2].0 == t[1].0 && t[2].1 > t[1].1);
+        assert!(titles(540.0).iter().all(|q| q.0 == MARGIN));
+        for blocks in [vec![table(3), table(50)], vec![table(3), table(3), table(12)]] {
+            let d = Doc { title: String::new(), sub: vec![], blocks };
+            assert!(layout(&d, 800.0, None, &Palette::new(false))[0].ops.iter().any(|o| matches!(o, Op::Rect { w, .. } if *w > 700.0)));
         }
     }
 

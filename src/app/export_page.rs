@@ -36,6 +36,7 @@ pub(super) fn everything(o: &mut ExportOptions) {
     let all = TableCols { mean: true, median: true, best: true, runs: true, compare: true, them: true, diff: true, faster_than: true, deaths: true, died_in: true, them_died: true, deaths_diff: true };
     *o = ExportOptions {
         format: o.format,
+        wide: o.wide,
         overview: true,
         runs: true,
         r_entered: true,
