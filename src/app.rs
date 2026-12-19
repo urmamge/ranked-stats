@@ -2142,11 +2142,17 @@ impl App {
                     } else {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            for (i, o) in opps.iter().enumerate() {
+                            // a big room would push the other columns off the page
+                            let shown = if opps.len() > 4 { 3 } else { opps.len() };
+                            for (i, o) in opps[..shown].iter().enumerate() {
                                 if i > 0 {
                                     ui.label(RichText::new(", ").color(theme::DIM));
                                 }
                                 player_link(ui, &o.nickname, &mut self.open_player);
+                            }
+                            if shown < opps.len() {
+                                let rest: Vec<&str> = opps[shown..].iter().map(|o| o.nickname.as_str()).collect();
+                                ui.label(RichText::new(format!(" + {} more", rest.len())).color(theme::DIM)).on_hover_text(rest.join(", "));
                             }
                         });
                     }
