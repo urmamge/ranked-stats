@@ -233,6 +233,10 @@ pub struct SeasonInfo {
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct LbSeasonResult {
+    #[serde(rename = "eloRate", default)]
+    pub elo: Option<i32>,
+    #[serde(rename = "eloRank", default)]
+    pub rank: Option<i32>,
     #[serde(rename = "phasePoint", default)]
     pub phase_points: Option<i32>,
     #[serde(default)]
@@ -253,6 +257,14 @@ pub struct LbUser {
     pub season_result: LbSeasonResult,
     #[serde(rename = "predPhasePoint", default)]
     pub pred_phase_points: Option<i32>,
+}
+
+impl LbUser {
+    /// (Elo, rank) at the end of the season a past leaderboard is for. The top-level ones are
+    /// always the current season's.
+    pub fn standing(&self, past: bool) -> (Option<i32>, Option<i32>) {
+        if past { (self.season_result.elo, self.season_result.rank) } else { (self.elo, self.rank) }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
@@ -342,4 +354,14 @@ pub struct UserLive {
     pub timelines: Vec<TimelineEvent>,
     #[serde(default)]
     pub completions: Vec<Completion>,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn past_season_standing() {
+        let u: super::LbUser = serde_json::from_str(r#"{"uuid":"a","nickname":"lowk3y_","eloRate":2311,"eloRank":37,"seasonResult":{"eloRate":2699,"eloRank":1,"phasePoint":229,"highest":2699}}"#).unwrap();
+        assert_eq!(u.standing(true), (Some(2699), Some(1)));
+        assert_eq!(u.standing(false), (Some(2311), Some(37)));
+    }
 }

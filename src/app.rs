@@ -2424,13 +2424,13 @@ impl App {
                     }
                     ui.end_row();
                     for (i, u) in lb.users.iter().enumerate() {
-                        ui.label(if phase { (i + 1).to_string() } else { opt(u.rank, |r| r.to_string()) });
+                        let (elo, rank) = u.standing(self.lb_season.is_some());
+                        ui.label(if phase { (i + 1).to_string() } else { opt(rank, |r| r.to_string()) });
                         player_link(ui, &u.nickname, &mut self.open_player);
                         if phase {
                             ui.label(RichText::new(opt(u.season_result.phase_points, |p| p.to_string())).font(theme::bold(14.0)));
                             ui.label(opt(u.pred_phase_points, |p| p.to_string()));
                         }
-                        let elo = u.elo;
                         ui.label(RichText::new(opt(elo, |e| e.to_string())).color(elo.map(|e| theme::tier_colour(Tier::of(e))).unwrap_or(theme::DIM)));
                         if !phase {
                             ui.label(opt(u.season_result.highest, |e| e.to_string()));
