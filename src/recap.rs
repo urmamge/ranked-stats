@@ -493,7 +493,8 @@ fn recap(kind: Kind, i: &Input, me: &str, ms: &[&Match], coverage: Coverage) -> 
                 if kind == Kind::Private && c.frac().is_finite() {
                     splits.push((k, c.frac()));
                 }
-                if c.saved_ms() > 0.0 {
+                // less would show as -0:00
+                if c.saved_ms() >= 1000.0 {
                     improved.push(c);
                 }
             }

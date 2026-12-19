@@ -567,8 +567,10 @@ impl App {
             let next = self.recap.slide as i32 + step;
             if next >= 0 && (next as usize) < list.len() {
                 self.recap.slide = next as usize;
-                self.recap.slide_start = now;
-                self.recap.paused_at = self.recap.paused_at.map(|_| now);
+                // while paused, the next slide shows with its animations finished
+                let paused = self.recap.paused_at.is_some();
+                self.recap.slide_start = if paused { now - 3.0 } else { now };
+                self.recap.paused_at = paused.then_some(now);
             }
         }
         if self.recap.paused_at.is_none() && !last {
@@ -1125,6 +1127,7 @@ impl App {
         let Some(d) = self.recap_data(ctx) else { return };
         let mut open = true;
         let mut save = false;
+        let before = (dlg.kind, dlg.portrait);
         egui::Window::new("Download summary card").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             egui::Grid::new("card-opts").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 let kinds = d.kinds();
@@ -1170,6 +1173,9 @@ impl App {
                 save = true;
             }
         });
+        if (dlg.kind, dlg.portrait) != before {
+            dlg.saved = None;
+        }
         if save && let Ok(r) = d.get(dlg.kind) {
             let page = summary_card(&d, r, dlg.portrait);
             let fonts = self.fonts();

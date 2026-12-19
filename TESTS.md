@@ -248,7 +248,7 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 ### recap-story
 **Steps:** open a player with 50 or more matches this year and press the Recap button.
 
-**Expected:** the slides play, the arrow keys, clicks and pause work, and it ends on the Results.
+**Expected:** the slides play, the arrow keys, clicks and pause work (moving on while paused shows the next slide in full), and it ends on the Results.
 
 ### recap-card
 **Steps:** on Results, save the card both ways up.
