@@ -562,8 +562,8 @@ pub fn layout(doc: &Doc, w: f32, page_h: Option<f32>, pal: &Palette) -> Vec<Page
     }
 
     p.y += 10.0;
-    p.need(16.0);
-    let y = p.y;
+    // in the bottom margin of a PDF page, so it never gets a page to itself
+    let y = page_h.map_or(p.y, |ph| ph - MARGIN / 2.0);
     p.text(MARGIN, y, 7.5, false, pal.dim, &format!("Ranked Stats · {}", crate::fmt::full_date(crate::fmt::now())), false);
     p.y += MARGIN;
     let h = page_h.unwrap_or(p.y);
