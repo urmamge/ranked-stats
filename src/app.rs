@@ -1331,6 +1331,10 @@ impl App {
                                 pick = Some(k.name.clone());
                             }
                         }
+                        if !valid && list.is_empty() {
+                            let why = if typed.len() < 2 { "Keep typing…" } else { "Names only have letters, numbers and _, up to 16" };
+                            ui.label(RichText::new(why).color(theme::DIM));
+                        }
                         let exact_known = list.iter().any(|k| k.name.to_lowercase() == typed);
                         if !exact_known && valid {
                             match self.lookups.get(&typed) {
@@ -2666,7 +2670,7 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("Windows");
+                    ui.label(if cfg!(windows) { "Windows" } else { "Window" });
                     ui.vertical(|ui| {
                         ui.checkbox(&mut draft.start_with_windows, if cfg!(windows) { "Start with Windows (in the system tray)" } else { "Start at login (in the system tray)" });
                         ui.checkbox(&mut draft.close_to_tray, "Closing the window keeps it running in the tray");
