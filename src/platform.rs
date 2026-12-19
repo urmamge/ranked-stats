@@ -44,13 +44,40 @@ fn without_appdir(value: &str, dir: &str) -> Option<String> {
     value.contains(dir).then(|| value.split(':').filter(|p| !p.is_empty() && !p.starts_with(dir)).collect::<Vec<_>>().join(":"))
 }
 
+/// Asks the shell directly, as `explorer /select` sometimes opens the folder with nothing selected.
+#[cfg(windows)]
+fn select_in_explorer(file: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let item = ILCreateFromPathW(path.as_ptr());
+        let ok = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0) >= 0;
+        if !item.is_null() {
+            ILFree(item);
+        }
+        CoUninitialize();
+        ok
+    }
+}
+
 /// Open the file's folder in the file manager with the file selected.
 pub fn show_in_folder(file: &Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // only the path in quotes: with the whole argument quoted, Explorer opens Documents
-        let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+        let file = file.to_path_buf();
+        // its own thread, as it needs COM and can take a moment
+        std::thread::spawn(move || {
+            if !select_in_explorer(&file) {
+                use std::os::windows::process::CommandExt;
+                // only the path in quotes: with the whole argument quoted, Explorer opens Documents
+                let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+            }
+        });
     }
     #[cfg(not(windows))]
     {
