@@ -152,7 +152,8 @@ impl Settings {
     /// it doesn't lose the overlays and private key in it.
     fn load_from(file: &Path) -> Settings {
         let Ok(text) = std::fs::read_to_string(file) else { return Settings::default() };
-        serde_json::from_str(&text).unwrap_or_else(|_| {
+        // some editors put a byte order mark at the start
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| {
             let _ = std::fs::rename(file, file.with_extension("json.broken"));
             Settings::default()
         })
@@ -210,6 +211,8 @@ mod tests {
         std::fs::write(&file, "{\"private_key\": \"abc").unwrap();
         assert_eq!(Settings::load_from(&file), Settings::default());
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.broken")).unwrap(), "{\"private_key\": \"abc");
+        std::fs::write(&file, "\u{feff}{\"default_player\": \"someone\"}").unwrap();
+        assert_eq!(Settings::load_from(&file).default_player, "someone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -32,7 +32,16 @@ pub fn delta(ms: f64) -> String {
 
 /// 0.123 -> "+12%".
 pub fn pct_signed(f: f64) -> String {
-    format!("{:+.0}%", f * 100.0)
+    match (f * 100.0).round() {
+        0.0 => "0%".into(), // not "-0%"
+        p => format!("{p:+.0}%"),
+    }
+}
+
+/// With a capital letter at the start.
+pub fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 pub fn pct(f: f64) -> String {
@@ -184,6 +193,8 @@ mod tests {
         assert_eq!(delta(-4200.0), "-4.2s");
         assert_eq!(delta(75_000.0), "+1:15.0");
         assert_eq!(pct_signed(0.123), "+12%");
+        assert_eq!(pct_signed(-0.002), "0%");
+        assert_eq!(sentence("couldn't"), "Couldn't");
     }
     #[test]
     fn year_starts() {
