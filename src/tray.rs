@@ -169,12 +169,17 @@ fn build(names: Arc<crate::names::Names>) -> Option<tray_icon::TrayIcon> {
     TrayIconBuilder::new().with_tooltip(TITLE).with_icon(icon).with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok()
 }
 
+#[cfg(windows)]
+fn reg() -> std::process::Command {
+    std::process::Command::new(crate::platform::windows_program(r"System32\reg.exe"))
+}
+
 /// Adds or removes the login entry (HKCU Run key, no admin), pointing at this exe.
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("reg");
+    let mut cmd = reg();
     if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         cmd.args(["add", RUN_KEY, "/v", TITLE, "/t", "REG_SZ", "/d", &format!("\"{}\" --minimised", exe.display()), "/f"]);
@@ -190,7 +195,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 #[cfg(windows)]
 pub fn autostart_on() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
+    reg()
         .args(["query", RUN_KEY, "/v", TITLE])
         .creation_flags(0x0800_0000)
         .output()
@@ -262,15 +267,15 @@ mod tests {
         use std::os::windows::process::CommandExt;
         let name = "Ranked Stats self-test";
         let exe = std::env::current_exe().unwrap();
-        let add = std::process::Command::new("reg")
+        let add = super::reg()
             .args(["add", super::RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", &format!("\"{}\" --minimised", exe.display()), "/f"])
             .creation_flags(0x0800_0000)
             .output()
             .unwrap();
         assert!(add.status.success());
-        let q = std::process::Command::new("reg").args(["query", super::RUN_KEY, "/v", name]).output().unwrap();
+        let q = super::reg().args(["query", super::RUN_KEY, "/v", name]).output().unwrap();
         let text = String::from_utf8_lossy(&q.stdout).to_string();
-        let del = std::process::Command::new("reg").args(["delete", super::RUN_KEY, "/v", name, "/f"]).output().unwrap();
+        let del = super::reg().args(["delete", super::RUN_KEY, "/v", name, "/f"]).output().unwrap();
         assert!(del.status.success());
         assert!(text.contains(&format!("\"{}\" --minimised", exe.display())), "{text}");
     }
