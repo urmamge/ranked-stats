@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
@@ -35,8 +35,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: System packages
         run: |
           sudo apt-get update
@@ -53,6 +55,21 @@ jobs:
           tar czf dist/ranked-stats-linux-x64.tar.gz ranked-stats
           # the bare binary is what tarball installs update themselves from
           cp target/release/ranked-stats dist/ranked-stats-linux-x64
+      # Fixed versions with their checksums, as these run on what gets signed. The runtime is the
+      # start of every AppImage, and the newest one gets downloaded if it isn't given.
+      - name: AppImage tools
+        run: |
+          get() { wget -q -O "$1" "https://$2" && echo "$3  $1" | sha256sum -c; }
+          get linuxdeploy-x86_64.AppImage \
+            github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage \
+            c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          get linuxdeploy-plugin-gtk.sh \
+            raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh \
+            b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171
+          get runtime-x86_64 \
+            github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+            2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
       # The tray library is loaded at runtime, so linuxdeploy can't see it: named by hand.
       # libxkbcommon and the Wayland libraries come from the user's system: 22.04's libxkbcommon
       # crashes on newer distros' compose files, and libwayland-client is never bundled anyway.
@@ -61,10 +78,8 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
           DEPLOY_GTK_VERSION: 3
           LDAI_OUTPUT: dist/ranked-stats-x86_64.AppImage
+          LDAI_RUNTIME_FILE: ${{ github.workspace }}/runtime-x86_64
         run: |
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          wget -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
-          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
           cp assets/icon-256.png ranked-stats.png
           cat > ranked-stats.desktop <<'DESKTOP'
           [Desktop Entry]
@@ -103,6 +118,7 @@ jobs:
     runs-on: windows-latest
     env:
       LLVM_MINGW_VERSION: "20261104"
+      LLVM_MINGW_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
     steps:
       - uses: actions/checkout@v4
       - name: Rust (gnullvm) and llvm-mingw
@@ -112,6 +128,7 @@ jobs:
           rustup default stable-x86_64-pc-windows-gnullvm
           $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64"
           Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP\llvm-mingw.zip").Hash -ne $env:LLVM_MINGW_SHA256) { throw "llvm-mingw's checksum is wrong" }
           Expand-Archive "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath $env:RUNNER_TEMP
           $l = ("$env:RUNNER_TEMP\$name" -replace '\\', '/')
           @(
@@ -122,7 +139,7 @@ jobs:
             "AR_x86_64_pc_windows_gnullvm=$l/bin/llvm-ar.exe"
             "WINDRES=$l/bin/x86_64-w64-mingw32-windres.exe"
           ) | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --release
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
@@ -138,13 +155,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
+      # before the step with the key, so nothing it downloads can read it
+      - run: cargo install rsign2 --version 0.6.7 --locked --quiet
       # the trusted comment names the version and file, which the app checks too
       - name: Sign
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
           # rsign made the key (no password), and minisign itself asks for one with it
-          cargo install rsign2 --locked --quiet
           v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           pub=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update.rs)
           umask 077
@@ -165,6 +183,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: sign
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -189,7 +209,7 @@ jobs:
 
           See the README for what each page shows and how the OBS overlays work.
           NOTES
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: true
           name: ${{ github.ref_name }}
