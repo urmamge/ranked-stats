@@ -61,6 +61,8 @@ pub struct Updater {
     /// GitHub's latest release, or RS_UPDATE_URL for a test release (the signature check
     /// still applies).
     url: String,
+    /// PUBLIC_KEY, except in the tests.
+    key: &'static str,
     agent: ureq::Agent,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -68,10 +70,10 @@ pub struct Updater {
 impl Updater {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Updater {
         let url = std::env::var("RS_UPDATE_URL").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-        Updater::with(target().filter(|t| writable(t)), url, wake)
+        Updater::with(target().filter(|t| writable(t)), url, PUBLIC_KEY, wake)
     }
 
-    fn with(target: Option<PathBuf>, url: String, wake: impl Fn() + Send + Sync + 'static) -> Updater {
+    fn with(target: Option<PathBuf>, url: String, key: &'static str, wake: impl Fn() + Send + Sync + 'static) -> Updater {
         let agent = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -92,6 +94,7 @@ impl Updater {
             auto: AtomicBool::new(false),
             on_start: AtomicBool::new(false),
             url,
+            key,
             agent,
             wake: Box::new(wake),
         }
@@ -203,8 +206,9 @@ impl Updater {
                     self.set(Status::Downloading { release: r.clone(), got: bytes.len() as u64, total });
                 }
             }
-            verify(&bytes, &sig, &r.version, asset_name(Some(&target)))?;
-            let staged = staged_path(&target);
+            verify(self.key, &bytes, &sig, &r.version, asset_name(Some(&target)))?;
+            let staged = beside(&target, ".update");
+            std::fs::write(beside(&target, ".update.minisig"), &sig).map_err(|e| format!("couldn't save it ({e})"))?;
             std::fs::write(&staged, &bytes).map_err(|e| format!("couldn't save it ({e})"))?;
             #[cfg(unix)]
             {
@@ -232,7 +236,7 @@ impl Updater {
     /// Puts the downloaded update in place and starts it, then this copy quits.
     pub fn restart(&self) -> bool {
         let Some(target) = self.target.as_ref() else { return false };
-        match swap(target).and_then(|()| start(target)) {
+        match swap(target, self.key).and_then(|()| start(target)) {
             Ok(()) => true,
             Err(e) => {
                 self.set(Status::DownloadFailed(e));
@@ -278,23 +282,18 @@ fn asset_name(target: Option<&Path>) -> &'static str {
     }
 }
 
-fn staged_path(target: &Path) -> PathBuf {
+/// A file next to the app, with its name plus `ending`.
+fn beside(target: &Path, ending: &str) -> PathBuf {
     let mut p = target.as_os_str().to_owned();
-    p.push(".update");
-    PathBuf::from(p)
-}
-
-fn old_path(target: &Path) -> PathBuf {
-    let mut p = target.as_os_str().to_owned();
-    p.push(".old");
+    p.push(ending);
     PathBuf::from(p)
 }
 
 /// The signature has to be from the release key, and its trusted comment has to name this
 /// version and file, so an older release or another platform's file can't be passed off.
-fn verify(bytes: &[u8], sig: &str, version: &str, name: &str) -> Result<(), String> {
+fn verify(key: &str, bytes: &[u8], sig: &str, version: &str, name: &str) -> Result<(), String> {
     use minisign_verify::{PublicKey, Signature};
-    let pk = PublicKey::from_base64(PUBLIC_KEY).map_err(|e| e.to_string())?;
+    let pk = PublicKey::from_base64(key).map_err(|e| e.to_string())?;
     let sig = Signature::decode(sig).map_err(|_| "the signature file is broken".to_string())?;
     pk.verify(bytes, &sig, false).map_err(|_| "the download's signature doesn't match, so it wasn't installed".to_string())?;
     if sig.trusted_comment() != format!("ranked-stats v{version} {name}") {
@@ -303,13 +302,30 @@ fn verify(bytes: &[u8], sig: &str, version: &str, name: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn swap(target: &Path) -> Result<(), String> {
-    let staged = staged_path(target);
-    if !staged.exists() {
-        return Err("the update isn't downloaded".into());
+/// Is the waiting update signed, and newer than `current`? When the app is kept in Downloads, a
+/// website can put a file with the same name there, so this can't rely on the check from when it
+/// was downloaded.
+fn check_waiting(target: &Path, key: &str, current: &str) -> Result<(), String> {
+    let bytes = std::fs::read(beside(target, ".update")).map_err(|_| "the update isn't downloaded")?;
+    let sig = std::fs::read_to_string(beside(target, ".update.minisig")).map_err(|_| "the update has no signature, so it wasn't installed")?;
+    let comment = minisign_verify::Signature::decode(&sig).map_err(|_| "the signature file is broken")?.trusted_comment().to_string();
+    let version = comment.strip_prefix("ranked-stats v").and_then(|c| c.split_once(' ')).map_or("", |(v, _)| v);
+    verify(key, &bytes, &sig, version, asset_name(Some(target)))?;
+    if !newer(version, current) {
+        return Err("the update isn't newer than this version, so it wasn't installed".into());
+    }
+    Ok(())
+}
+
+fn swap(target: &Path, key: &str) -> Result<(), String> {
+    let (staged, sig) = (beside(target, ".update"), beside(target, ".update.minisig"));
+    if let Err(e) = check_waiting(target, key, VERSION) {
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&sig);
+        return Err(e);
     }
     if cfg!(windows) {
-        let old = old_path(target);
+        let old = beside(target, ".old");
         let _ = std::fs::remove_file(&old);
         std::fs::rename(target, &old).map_err(|e| format!("couldn't move the old version ({e})"))?;
         if let Err(e) = std::fs::rename(&staged, target) {
@@ -319,6 +335,7 @@ fn swap(target: &Path) -> Result<(), String> {
     } else {
         std::fs::rename(&staged, target).map_err(|e| format!("couldn't put the new version in place ({e})"))?;
     }
+    let _ = std::fs::remove_file(&sig);
     Ok(())
 }
 
@@ -338,16 +355,16 @@ fn start(target: &Path) -> Result<(), String> {
 /// True when the new version was started and this one should just exit.
 pub fn install_waiting() -> bool {
     let Some(target) = target() else { return false };
-    if !staged_path(&target).exists() {
+    if !beside(&target, ".update").exists() {
         return false;
     }
-    swap(&target).is_ok() && start(&target).is_ok()
+    swap(&target, PUBLIC_KEY).is_ok() && start(&target).is_ok()
 }
 
 /// At startup: tidies up after an update.
 pub fn clean_up() {
     if let Some(t) = target() {
-        let _ = std::fs::remove_file(old_path(&t));
+        let _ = std::fs::remove_file(beside(&t, ".old"));
     }
 }
 
@@ -396,6 +413,8 @@ fn notes(body: &str) -> String {
 mod tests {
     use super::*;
 
+    const TEST_KEY: &str = include_str!("../fixtures/update/test.pub");
+
     #[test]
     fn versions() {
         assert!(newer("0.2.0", "0.1.0"));
@@ -411,15 +430,18 @@ mod tests {
         assert_eq!(notes(body), "Changes\n- 2026 Recap\n- Updates");
     }
 
-    /// fixtures/update: a file signed with the release key the way release.yml signs builds.
+    /// fixtures/update: a file signed the way release.yml signs builds, but with a test key.
     #[test]
     fn signature() {
         let bytes = std::fs::read("fixtures/update/ranked-stats.exe").unwrap();
         let sig = std::fs::read_to_string("fixtures/update/ranked-stats.exe.minisig").unwrap();
-        assert_eq!(verify(&bytes, &sig, "99.0.0", "ranked-stats.exe"), Ok(()));
-        assert!(verify(&bytes, &sig, "99.0.1", "ranked-stats.exe").is_err());
-        assert!(verify(&bytes, &sig, "99.0.0", "ranked-stats-x86_64.AppImage").is_err());
-        assert!(verify(b"something else", &sig, "99.0.0", "ranked-stats.exe").is_err());
+        let check = |bytes: &[u8], version, name| verify(TEST_KEY.trim(), bytes, &sig, version, name);
+        assert_eq!(check(&bytes, "99.0.0", "ranked-stats.exe"), Ok(()));
+        assert!(check(&bytes, "99.0.1", "ranked-stats.exe").is_err());
+        assert!(check(&bytes, "99.0.0", "ranked-stats-x86_64.AppImage").is_err());
+        assert!(check(b"something else", "99.0.0", "ranked-stats.exe").is_err());
+        // the test key is no good for a real update
+        assert!(verify(PUBLIC_KEY, &bytes, &sig, "99.0.0", "ranked-stats.exe").is_err());
     }
 
     /// Serves a release like GitHub's from fixtures/update on a local port.
@@ -465,29 +487,59 @@ mod tests {
     /// Check, download, verify and swap, the same as a real update but against fake_github.
     #[test]
     fn update_from_local_release() {
-        let dir = std::env::temp_dir().join(format!("rs-update-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join(asset_name(None));
-        std::fs::write(&target, "old version").unwrap();
-        let u = Updater::with(Some(target.clone()), fake_github(), || {});
+        let (dir, target) = test_install("update");
+        let u = Updater::with(Some(target.clone()), fake_github(), TEST_KEY.trim(), || {});
 
         u.check();
         let Status::Available(r) = u.status() else { panic!("{:?}", u.status()) };
         assert_eq!((r.version.as_str(), r.notes.as_str()), ("99.0.0", "- Fixes"));
         u.download(r);
         assert!(matches!(u.status(), Status::Ready(_)), "{:?}", u.status());
-        swap(&target).unwrap();
+        swap(&target, TEST_KEY.trim()).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), std::fs::read(format!("fixtures/update/{}", asset_name(None))).unwrap());
-        assert!(!staged_path(&target).exists());
+        assert!(!beside(&target, ".update").exists() && !beside(&target, ".update.minisig").exists());
         if cfg!(windows) {
-            assert_eq!(std::fs::read_to_string(old_path(&target)).unwrap(), "old version");
+            assert_eq!(std::fs::read_to_string(beside(&target, ".old")).unwrap(), "old version");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with an app in it that says "old version".
+    fn test_install(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rs-{name}-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(asset_name(None));
+        std::fs::write(&target, "old version").unwrap();
+        (dir, target)
+    }
+
+    #[test]
+    fn waiting_update() {
+        let (dir, target) = test_install("waiting");
+        let (staged, staged_sig) = (beside(&target, ".update"), beside(&target, ".update.minisig"));
+        let file = format!("fixtures/update/{}", asset_name(None));
+        let (good, sig) = (std::fs::read(&file).unwrap(), std::fs::read_to_string(format!("{file}.minisig")).unwrap());
+        // no signature, a broken one, and another file with the right one
+        for (bytes, sig) in [(&good[..], None), (&good[..], Some("rubbish")), (&b"something else"[..], Some(sig.as_str()))] {
+            std::fs::write(&staged, bytes).unwrap();
+            if let Some(s) = sig {
+                std::fs::write(&staged_sig, s).unwrap();
+            }
+            assert!(swap(&target, TEST_KEY.trim()).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old version");
+            assert!(!staged.exists() && !staged_sig.exists());
+        }
+        std::fs::write(&staged, &good).unwrap();
+        std::fs::write(&staged_sig, &sig).unwrap();
+        assert!(check_waiting(&target, PUBLIC_KEY, "1.0.0").is_err());
+        assert!(check_waiting(&target, TEST_KEY.trim(), "99.0.0").is_err());
+        assert_eq!(check_waiting(&target, TEST_KEY.trim(), "98.9.9"), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn bad_signature() {
         let sig = "untrusted comment: x\nRUQ0F0Lkt6jXahxVShthImfB28YklKZNZGqcN2sSNNljJc0M4Yg1cagT\ntrusted comment: ranked-stats v0.2.0 ranked-stats.exe\nAAAA";
-        assert!(verify(b"hello", sig, "0.2.0", "ranked-stats.exe").is_err());
+        assert!(verify(PUBLIC_KEY, b"hello", sig, "0.2.0", "ranked-stats.exe").is_err());
     }
 }
