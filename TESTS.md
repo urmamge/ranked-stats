@@ -51,6 +51,7 @@ point at them.
 |  | [overlay-port-taken](#overlay-port-taken) | The port is used by something else | ✓ | ✓ |
 |  | [overlay-port-change](#overlay-port-change) | Changing the port | ✓ | ✓ |
 |  | [overlay-delete](#overlay-delete) | Deleting one | ✓ | ✓ |
+|  | [overlay-other-sites](#overlay-other-sites) | Another website calls it | ✓ | ✓ |
 | Settings and tray | [settings-persist](#settings-persist) | Settings are kept | ✓ | ✓ |
 |  | [settings-other-changes](#settings-other-changes) | Changes made while Settings is open | ✓ | ✓ |
 |  | [close-to-tray](#close-to-tray) | Closing to the tray | ✓ | ✓ |
@@ -61,13 +62,16 @@ point at them.
 |  | [update-next-start](#update-next-start) | Installing it on the next start | ✓ | ✓ |
 |  | [update-later-skip](#update-later-skip) | Later and Skip this version | ✓ | ✓ |
 |  | [update-bad-file](#update-bad-file) | A changed download | ✓ | ✓ |
+|  | [update-planted-file](#update-planted-file) | Another file named like an update | ✓ | ✓ |
 |  | [update-offline](#update-offline) | No internet | ✓ | ✓ |
 | Windows only | [win-console](#win-console) | No console windows |  | ✓ |
 |  | [win-odd-path](#win-odd-path) | A folder with spaces and accents |  | ✓ |
+|  | [win-fake-reg](#win-fake-reg) | Another `reg.exe` next to it |  | ✓ |
 | Linux only | [linux-install](#linux-install) | `install.sh` from the download | ✓ |  |
 |  | [linux-appimage](#linux-appimage) | The AppImage | ✓ |  |
 |  | [linux-no-tray-library](#linux-no-tray-library) | No appindicator library | ✓ |  |
 |  | [linux-read-only](#linux-read-only) | Installed by a package manager | ✓ |  |
+|  | [linux-settings-file](#linux-settings-file) | Who can read the settings | ✓ |  |
 
 ## Test data
 
@@ -82,8 +86,8 @@ its folder in Settings. The json has to be written after the process starts.
 
 **The test release.** The app looks at `RS_UPDATE_URL` instead of GitHub when it's set. It needs to
 answer like GitHub's `releases/latest`, with files signed by the release key. Running the Release
-workflow by hand makes signed builds without publishing anything, and `fixtures/update` has signed
-dummy files for version 99.0.0.
+workflow by hand makes signed builds without publishing anything. The files in `fixtures/update` are
+signed with a test key, so only `cargo test` takes them.
 
 Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 `~/.local/share/ranked-stats` on Linux. `RS_DATA_DIR` puts everything in another folder.
@@ -317,6 +321,13 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 
 **Expected:** it goes from the sidebar and stays gone after a restart.
 
+### overlay-other-sites
+**Steps:** with an overlay open in OBS and the app in the tray, open any website in a browser and run
+`fetch("http://localhost:47923/app/show", { mode: "no-cors" })` in its console. Then add an image with
+the address of a saved head (`/head/<uuid>.png`) to that page. Allow local network access if it asks.
+
+**Expected:** both get a 403, so the app's window stays closed and the image doesn't load. The overlay in OBS carries on, and its link still opens in the browser.
+
 ## Settings and tray
 
 ### settings-persist
@@ -371,6 +382,12 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 
 **Expected:** it says the signature doesn't match, and the app isn't replaced.
 
+### update-planted-file
+**Steps:** quit, put another program next to the app with the app's file name plus `.update` (such as
+`ranked-stats.exe.update`), and start the app. Do it again with a `.update.minisig` from a real release.
+
+**Expected:** the app opens as the same version, the other program never runs, and both files are gone.
+
 ### update-offline
 **Steps:** turn the network off and press Check now.
 
@@ -393,6 +410,11 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 
 **Expected:** it runs, and the login entry points at the right path in quotes.
 
+### win-fake-reg
+**Steps:** copy another program next to the app as `reg.exe` and `explorer.exe`, then turn on start at login and open a link.
+
+**Expected:** the login entry is added and the link opens, without either copy running.
+
 ## Linux only
 
 ### linux-install
@@ -414,3 +436,8 @@ Files: `%APPDATA%\ranked-stats` and `%LOCALAPPDATA%\ranked-stats` on Windows,
 **Steps:** put the binary in `/usr/bin` and set up a newer test release.
 
 **Expected:** the bar says to update it with the package manager, with no Update now button.
+
+### linux-settings-file
+**Steps:** change a setting, then run `stat -c %a ~/.local/share/ranked-stats/settings.json`.
+
+**Expected:** `600`, as the private key is saved in it.

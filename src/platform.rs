@@ -3,10 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The full path of a program that comes with Windows. With only the name, Windows looks next to
+/// the app first, and that can be the Downloads folder.
+#[cfg(windows)]
+pub fn windows_program(file: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join(file)
+}
+
 /// Open a link in the browser, or a file/folder with its default app.
 pub fn open(target: impl AsRef<std::ffi::OsStr>) {
     #[cfg(windows)]
-    let _ = Command::new("explorer").arg(target).spawn();
+    let _ = Command::new(windows_program("explorer.exe")).arg(target).spawn();
     #[cfg(not(windows))]
     let _ = system_command("xdg-open").arg(target).spawn();
 }
@@ -75,7 +82,7 @@ pub fn show_in_folder(file: &Path) {
             if !select_in_explorer(&file) {
                 use std::os::windows::process::CommandExt;
                 // only the path in quotes: with the whole argument quoted, Explorer opens Documents
-                let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+                let _ = Command::new(windows_program("explorer.exe")).raw_arg(format!("/select,\"{}\"", file.display())).spawn();
             }
         });
     }
