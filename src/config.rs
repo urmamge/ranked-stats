@@ -143,6 +143,19 @@ pub fn cache_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("ranked-stats")
 }
 
+/// Only lets this user read the file, as the private key is in it. Windows does that for its data
+/// folder already.
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // one left by a crash would keep its old permissions
+    let _ = std::fs::remove_file(file);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(file)?.write_all(text.as_bytes())
+}
+
 impl Settings {
     pub fn load() -> Settings {
         Settings::load_from(&data_dir().join("settings.json"))
@@ -169,7 +182,7 @@ impl Settings {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             // written next to it first, so a crash can't leave half a file
             let tmp = dir.join("settings.json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
+            if write_private(&tmp, &text).is_ok() {
                 let _ = std::fs::rename(&tmp, dir.join("settings.json"));
             }
         }
@@ -226,5 +239,17 @@ mod tests {
         let saved = now.with_edits(draft);
         assert_eq!(saved.default_player, "someone");
         assert_eq!((saved.favourites.len(), saved.overlays.len()), (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("rs-private-test-{}", std::process::id()));
+        std::fs::write(&file, "left by a crash").unwrap();
+        write_private(&file, "{}").unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        let _ = std::fs::remove_file(&file);
     }
 }
