@@ -224,7 +224,8 @@ impl Baseline {
         self.set_status(format!("Downloading comparison data (S{season})"));
         let mut text = String::new();
         let Some(gz) = api.download(&url) else { return };
-        if flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut text).is_err() {
+        // a whole season's sample is about 20 MB unzipped
+        if flate2::read::GzDecoder::new(&gz[..]).take(512 << 20).read_to_string(&mut text).is_err() {
             return;
         }
         let d = self.get(season);
