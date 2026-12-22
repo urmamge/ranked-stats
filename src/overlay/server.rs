@@ -2,8 +2,8 @@
 //! `/overlay/<id>` is the page, `/data/<id>` its numbers (the page asks twice a second),
 //! `/head/<uuid>.png` the skin head. Only this PC can reach it.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,12 +40,20 @@ pub fn start(engine: Arc<Engine>, port: u16) {
 
 fn handle(mut s: TcpStream, e: &Engine) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut buf = [0u8; 4096];
-    let n = s.read(&mut buf)?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let full = req.split_whitespace().nth(1).unwrap_or("/");
+    let mut reader = BufReader::new((&s).take(64 << 10));
+    let mut head = Vec::new();
+    // as far as the blank line after the headers
+    while !head.ends_with(b"\r\n\r\n") {
+        if reader.read_until(b'\n', &mut head)? == 0 {
+            return Ok(());
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let full = head.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = full.split_once('?').unwrap_or((full, ""));
-    let (status, ctype, body): (&str, &str, Vec<u8>) = if let Some(id) = path.strip_prefix("/overlay/") {
+    let (status, ctype, body): (&str, &str, Vec<u8>) = if !allowed(&head, path) {
+        ("403 Forbidden", "text/plain", b"not allowed".to_vec())
+    } else if let Some(id) = path.strip_prefix("/overlay/") {
         match id.parse::<u32>() {
             Ok(_) => ("200 OK", "text/html; charset=utf-8", PAGE.replace("__PAGE_VERSION__", &page_version()).into_bytes()),
             Err(_) => not_found(),
@@ -94,6 +102,17 @@ fn handle(mut s: TcpStream, e: &Engine) -> std::io::Result<()> {
         body.len()
     )?;
     s.write_all(&body)
+}
+
+/// Any website can send requests to this PC, or point its own address here to read the answers, so
+/// only the app and its own pages get one. Browsers say where a request came from in
+/// Sec-Fetch-Site. The overlay page has no numbers in it, so it can be put inside another page.
+fn allowed(head: &str, path: &str) -> bool {
+    let header = |name: &str| head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+    let host = header("Host").unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    (host.eq_ignore_ascii_case("localhost") || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()))
+        && (path.starts_with("/overlay/") || matches!(header("Sec-Fetch-Site"), None | Some("same-origin" | "none")))
 }
 
 /// Changes whenever the page itself changes.
@@ -262,3 +281,27 @@ poll();
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn who_gets_an_answer() {
+        let ask = |path: &str, host: &str, from: &str| allowed(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: {from}\r\n\r\n"), path);
+        // OBS opening the overlay, the overlay asking for its numbers, and a second copy of the app
+        assert!(ask("/overlay/1", "localhost:47923", "none"));
+        assert!(ask("/data/1", "127.0.0.1:47923", "same-origin"));
+        assert!(allowed("GET /app/show HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "/app/show"));
+        // an overlay inside another page
+        assert!(ask("/overlay/1", "localhost:47923", "cross-site"));
+        // another website, something else on this PC, and a website whose address points here
+        for path in ["/app/show", "/head/0.png", "/data/1", "/measured/1", "/"] {
+            assert!(!ask(path, "localhost:47923", "cross-site"));
+            assert!(!ask(path, "localhost:47923", "same-site"));
+            assert!(!ask(path, "example.com:47923", "same-origin"));
+        }
+        // browsers don't send Sec-Fetch-Site to this one, and it reaches this PC on Linux
+        assert!(!allowed("GET /app/show HTTP/1.1\r\nHost: 0.0.0.0:47923\r\n\r\n", "/app/show"));
+    }
+}

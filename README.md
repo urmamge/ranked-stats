@@ -116,8 +116,9 @@ Everything stays on your PC:
 - Linux: `~/.local/share/ranked-stats` (all of it)
 
 The app only talks to the MCSR Ranked API, Mojang (skins, minotar.net as a backup), GitHub (the
-shared comparison data and update checks) and, if an overlay uses one, Google Fonts. Your private key, if you add
-one, is only sent to MCSR Ranked. The overlay server only listens on `localhost`.
+shared comparison data and update checks) and Google Fonts, which every overlay loads its font
+from. Your private key, if you add one, is only sent to MCSR Ranked. The overlay server only
+listens on `localhost`, and other websites can't use it.
 
 To move to another PC (or from Windows to Linux), copy those folders across. The comparison
 sample is the bit worth keeping, as it takes days to collect.
